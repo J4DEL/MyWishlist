@@ -1,7 +1,8 @@
 export class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -16,8 +17,8 @@ export function json(value, status = 200, headers = {}) {
   });
 }
 
-export function error(status, message) {
-  throw new HttpError(status, message);
+export function error(status, message, code) {
+  throw new HttpError(status, message, code);
 }
 
 export async function readBytes(request, limit, message) {

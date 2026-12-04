@@ -6,7 +6,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { DEFAULT_SITE, DEFAULT_THEME } from '../shared/config.js';
 import { matchingItems } from '../client/wishlist.js';
 import { refreshPrices } from '../client/price-refresh.js';
-import { extractProduct, lookupUrl } from '../server/products.js';
+import { extractProduct } from '../server/productMetadata.js';
+import { lookupUrl } from '../server/products.js';
 import { localRuntime } from './local-runtime.mjs';
 
 await import('./build.mjs');
@@ -126,7 +127,7 @@ try {
   await send('/api/admin/items/' + itemId, { method: 'DELETE', owner: true });
   assert.equal((await read()).items.length, 0);
 
-  const productUrl = 'https://www.bestbuy.ca/en-ca/product/test';
+  const productUrl = 'https://www.bestbuy.ca/en-ca/product/test/12345678';
   const retailerItem = { ...item, product_url: productUrl, category_id: null };
   const ld = (value) => `<script type="application/ld+json">${JSON.stringify(value)}</script>`;
   const product = {
@@ -157,19 +158,27 @@ try {
   const originalFetch = globalThis.fetch;
   let fetched = 0;
   globalThis.fetch = async (url, options) => {
-    assert.equal(options.redirect, 'error');
+    assert.equal(options.redirect, 'manual');
     assert.equal(typeof options.signal.aborted, 'boolean');
     assert.equal(new URL(url).hostname, 'www.bestbuy.ca');
     fetched++;
-    if (url.endsWith('/redirect')) return new Response(null, { status: 302, headers: { location: 'https://other.test' } });
-    if (url.endsWith('/large')) return new Response(' '.repeat(256 * 1024) + ld(product), { headers: { 'content-type': 'text/html' } });
+    const fixture = new URL(url).searchParams.get('fixture');
+    if (fixture === 'redirect') return new Response(null, { status: 302, headers: { location: 'https://other.test' } });
+    if (fixture === 'safe') return new Response(null, { status: 302, headers: { location: productUrl } });
+    if (fixture === 'large') return new Response(' '.repeat(896 * 1024) + ld(product), { headers: { 'content-type': 'text/html' } });
+    if (fixture === 'late') return new Response(' '.repeat(300 * 1024) + ld(product), { headers: { 'content-type': 'text/html' } });
+    if (fixture === 'denied' || denyRefresh) return new Response(null, { status: 403 });
     return new Response(ld(product), { headers: { 'content-type': 'text/html; charset=utf-8' } });
   };
+  let denyRefresh = false;
   try {
     const lookup = (url, extra = {}) => send('/api/admin/product-lookup', { method: 'POST', owner: true, body: { url }, ...extra });
     await lookup(productUrl, { owner: false, expected: 401 });
     await lookup('https://www.bestbuy.ca.other.test/path', { expected: 422 });
+    assert.equal((await (await lookup('https://www.amazon.ca/dp/B000000000', { expected: 422 })).json()).code, 'unsupported_retailer');
     assert.equal(fetched, 0);
+    await environment.DB.prepare('INSERT INTO product_lookup_cache VALUES(?,?,?)')
+      .bind(productUrl, JSON.stringify({ error: 'Legacy failure' }), Date.now() / 1000 + 300).run();
     const result = await (await lookup(productUrl + '#fragment')).json();
     assert.equal(result.name, 'Test product');
     assert.equal(result.image_url, 'https://www.bestbuy.ca/media/test.jpg');
@@ -178,10 +187,14 @@ try {
     const cached = await (await lookup(productUrl)).json();
     assert.equal(cached.checked_at, result.checked_at);
     assert.equal(fetched, 1);
-    await lookup(productUrl + '/redirect', { expected: 422 });
-    await lookup(productUrl + '/large', { expected: 422 });
+    for (const [fixture, code] of [['redirect', 'redirect_blocked'], ['large', 'metadata_limit'], ['denied', 'retailer_restricted']]) {
+      const failure = await (await lookup(productUrl + '?fixture=' + fixture, { expected: 422 })).json();
+      assert.equal(failure.code, code);
+    }
+    assert.equal((await (await lookup(productUrl + '?fixture=safe')).json()).price, 4999);
+    assert.equal((await (await lookup(productUrl + '?fixture=late')).json()).price, 4999);
     const { id: parsedId } = await (await send('/api/admin/items', {
-      method: 'POST', owner: true, body: { ...retailerItem, availability: 'Check in store', price_checked_at: cached.checked_at },
+      method: 'POST', owner: true, body: { ...retailerItem, availability: 'Check in store', original_price: '79.99', price_checked_at: cached.checked_at },
     })).json();
     const refresh = (expected = 200) => send('/api/admin/price-refresh/' + parsedId, { method: 'POST', owner: true, expected });
     assert.equal((await (await refresh()).json()).price, 4999);
@@ -190,12 +203,25 @@ try {
     assert.equal(found.price_checked_at, undefined);
     const saved = (await (await send('/api/admin/data', { owner: true })).json()).items[0];
     assert.equal(saved.price_checked_at, result.checked_at);
-    await send('/api/admin/items/' + parsedId, { method: 'PUT', owner: true, body: { ...retailerItem, price: 100, price_refresh_enabled: false } });
+    assert.equal(saved.original_price, 7999);
+    await environment.DB.prepare('UPDATE product_lookup_cache SET expires_at=0 WHERE url=?').bind('metadata-v2:' + productUrl).run();
+    denyRefresh = true;
+    assert.equal((await (await refresh(422)).json()).code, 'retailer_restricted');
+    const retained = (await (await send('/api/admin/data', { owner: true })).json()).items[0];
+    assert.equal(retained.price, 4999);
+    assert.equal(retained.original_price, 7999);
+    assert.equal(retained.price_checked_at, result.checked_at);
+    denyRefresh = false;
+    await send('/api/admin/items/' + parsedId, { method: 'PUT', owner: true,
+      body: { ...retailerItem, price: 100, variant: 'Hand-picked model', price_refresh_enabled: false } });
     await refresh(409);
     assert.equal((await read()).items[0].price, 10000);
+    const edited = (await (await send('/api/admin/data', { owner: true })).json()).items[0];
+    assert.equal(edited.variant, 'Hand-picked model');
+    assert.equal(edited.price_checked_at, null);
     const minute = Math.floor(Date.now() / 60000);
     await environment.DB.prepare("UPDATE product_lookup_budget SET interval_start=?,count=24 WHERE scope='minute'").bind(minute).run();
-    await lookup(productUrl + '/limited', { expected: 429 });
+    await lookup(productUrl + '?fixture=limited', { expected: 429 });
     await send('/api/admin/items/' + parsedId, { method: 'DELETE', owner: true });
   } finally {
     globalThis.fetch = originalFetch;

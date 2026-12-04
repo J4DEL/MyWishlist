@@ -39,6 +39,10 @@ export function item(input) {
   ];
 }
 
+export function originalPrice(value) {
+  return value === '' || value == null ? null : Math.round(number(value, 'Original price', 0, 10_000_000) * 100);
+}
+
 export function category(input) {
   return [text(input.name, 'Category name', 35, true), number(input.display_order, 'Order', 0, 999, true)];
 }

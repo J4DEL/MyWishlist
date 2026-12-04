@@ -239,7 +239,8 @@ export async function AdminDashboard(root) {
 
   function editItem(id) {
     const record = data.items.find((item) => item.id === id);
-    const item = { ...(record ?? blankItem), price: record?.price == null ? '' : (record.price / 100).toFixed(2) };
+    const item = { ...(record ?? blankItem), price: record?.price == null ? '' : (record.price / 100).toFixed(2),
+      original_price: record?.original_price == null ? '' : (record.original_price / 100).toFixed(2) };
     const categories = [['', 'Uncategorized'], ...data.categories.map((category) => [category.id, category.name])];
     const dialog = openEditor(record ? 'Edit item' : 'Add item', `<form class="editor-form">
       ${field('Product name', 'name', item.name, 'required maxlength="140"')}
@@ -249,7 +250,11 @@ export async function AdminDashboard(root) {
       </div>
       <div class="form-grid triple">${field('Price', 'price', item.price, 'type="number" inputmode="decimal" min="0" max="10000000" step="0.01"')}
       ${field('Currency', 'currency', item.currency, 'required maxlength="3" pattern="[A-Za-z]{3}"')}${selectField('Category', 'category_id', item.category_id ?? '', categories)}</div>
-      ${field('Availability', 'availability', item.availability ?? '', 'maxlength="60" placeholder="Optional"')}
+      <div class="form-grid triple">
+        ${field('Original price', 'original_price', item.original_price, 'type="number" inputmode="decimal" min="0" max="10000000" step="0.01" placeholder="Optional"')}
+        ${field('Selected variant', 'variant', item.variant ?? '', 'maxlength="120" placeholder="Optional"')}
+        ${field('Availability', 'availability', item.availability ?? '', 'maxlength="60" placeholder="Optional"')}
+      </div>
       <div class="price-settings">
         <label class="manual-price"><input type="checkbox" name="manual_price" ${checked(item.price_refresh_enabled === 0)}> Keep manual price</label>
         ${record ? '<button class="button" type="button" data-refresh-price>Refresh price</button>' : ''}
@@ -282,7 +287,12 @@ export async function AdminDashboard(root) {
     file.addEventListener('change', updatePreview);
     form.elements.image_url.addEventListener('input', updatePreview);
     form.elements.product_url.addEventListener('input', () => {
-      checkedAt = form.elements.product_url.value.trim() === item.product_url ? item.price_checked_at : null;
+      checkedAt = form.elements.product_url.value.trim() === item.product_url &&
+        form.elements.variant.value.trim() === (item.variant ?? '') ? item.price_checked_at : null;
+      showCheckedAt();
+    });
+    form.elements.variant.addEventListener('input', () => {
+      checkedAt = null;
       showCheckedAt();
     });
     form.querySelector('[data-autofill]').addEventListener('click', () => {
@@ -299,17 +309,23 @@ export async function AdminDashboard(root) {
           status(form, 'The link changed. Use Auto-fill again for this link.');
           return;
         }
-        for (const name of ['name', 'image_url', 'availability']) {
+        for (const name of ['name', 'image_url', 'availability', 'variant']) {
           if (product[name] && (name !== 'image_url' || !file.files[0])) form.elements[name].value = product[name];
         }
         if (product.checked_at && !form.elements.manual_price.checked) {
+          const changedCurrency = form.elements.currency.value.toUpperCase() !== product.currency;
           form.elements.price.value = (product.price / 100).toFixed(2);
+          if (product.original_price != null) {
+            form.elements.original_price.value = (product.original_price / 100).toFixed(2);
+          } else if (changedCurrency) {
+            form.elements.original_price.value = '';
+          }
           form.elements.currency.value = product.currency;
           checkedAt = product.checked_at;
           showCheckedAt();
         }
         updatePreview();
-        status(form, product.checked_at ? 'Product details loaded. Review them before saving.' : 'Some details loaded. Enter the price manually.');
+        status(form, product.diagnostic?.message ?? 'Product details loaded. Review them before saving.');
       });
     });
     form.querySelector('[data-refresh-price]')?.addEventListener('click', () => {

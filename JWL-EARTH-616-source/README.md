@@ -21,9 +21,34 @@ Open `http://127.0.0.1:4173/admin` and sign in with your existing local account.
 
 ## Retailer support
 
-Auto-fill reads public Schema.org Product JSON-LD. The allowed hosts are `www.apple.com`, `www.bestbuy.ca`, `www.ikea.com`, `www.lego.com`, `www.indigo.ca`, `www.simons.ca`, and `www.uniqlo.com`. Actual support varies by product, region and retailer. Redirects, blocked requests, pages that require JavaScript, missing structured data and ambiguous variant prices fall back to manual entry. Use the final retailer URL from your browser when a pasted link redirects.
+Auto-fill combines Schema.org JSON-LD, scoped microdata, product-specific Open Graph and meta tags, and product records publicly embedded in page data. Keychron and NuPhy can also use Shopify's documented Ajax Product API after their product page loads. Retailer-provided currency and variant information determines which prices can be saved. Original price and variant are editable optional fields. Price refresh leaves saved values alone when the retrieved price, currency or variant cannot be verified.
 
-Lookups use a six-second deadline, inspect the first 256 KiB of HTML, cache results for five minutes, and limit uncached checks to 24 per minute and 200 per UTC day. Bulk refresh runs one item at a time when you request it. The browser loads retailer-provided image URLs directly.
+### Compatibility checks
+
+These results are from sample product URLs fetched through the lookup engine on December 4, 2026. Availability can vary by item, region and network.
+
+| Result | Retailers and details |
+| --- | --- |
+| Verified working | LEGO Canada (Millennium Falcon and Wildflower Bouquet), IKEA Canada (ALEX drawer unit), Apple Canada (AirPods Pro 3), Costco Canada (Logitech MK540), Samsung Canada (Galaxy S26 Ultra), and Keychron (K2 with a selected variant). Each returned a title, image, and price with its currency. Keychron also returned the selected option and original price. |
+| Partially working | UNIQLO Canada returned item name and image from the canonical page. Keychron without a variant returned name and image and withheld the price because the variants differed. |
+| Blocked in the live test | Best Buy Canada and Adidas Canada returned HTTP 403. NuPhy returned HTTP 429. The backend stopped on each response. |
+| Tested without success | The Nike Canada sample timed out. |
+| Manual entry | Amazon Canada and US, Temu, AliExpress, Walmart, Etsy, eBay, and SHEIN have no enabled backend adapter. Amazon's Creators API requires an approved Associates account and qualifying sales. |
+| Not tested | Indigo, Simons, Canada Computers, and Newegg have reviewed URL rules. Other Shopify and independent shops require an exact storefront entry and a successful live test. |
+
+Amazon's [Creators API onboarding](https://affiliate-program.amazon.com/creatorsapi/docs/en-us/onboarding/register-for-creators-api) and [Associates policies](https://associates.amazon.ca/help/operating/policies) describe access eligibility and permitted use. The Shopify adapter uses the [official Ajax Product API](https://shopify.dev/docs/api/ajax/reference/product).
+
+### Lookup limits and diagnostics
+
+The backend accepts exact HTTPS storefront hosts and product paths defined in `server/retailers.js`. Each redirect is checked against the same retailer, market and selected variant before it is followed. Shopify's same-store product endpoint uses a fixed path pattern. Arbitrary shop domains and shared hosting suffixes require review before they can become fetch targets.
+
+Each lookup has a nine-second shared deadline. HTML reads are capped at 896 KiB, IKEA at 1.25 MiB for late structured data, and Shopify at 384 KiB for the page plus 128 KiB for the product response. Successful and partial results are cached for five minutes. Failed requests are cached for 45 seconds, or two minutes for access restrictions. The limits remain 24 uncached checks per minute and 200 per UTC day. The browser loads retailer-provided image URLs directly.
+
+The dashboard distinguishes an unsupported store, access restrictions, HTTP failures, unsafe redirects, timeouts, and missing or malformed metadata. It also explains when a lookup found only part of the product or could not confirm a variant or price. Test results on production Cloudflare Workers Free are still pending. Large pages can hit its CPU limit.
+
+### Future browser capture
+
+An optional extension could use a click to read the product and selected option already visible in your browser, then open a review step in your signed-in J.WL dashboard. That could help when a permitted product page renders details in JavaScript or a backend fetch receives a different page. Chrome's [activeTab permission](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab) grants temporary access to the focused tab after a user gesture. Capturing visible details would still depend on the retailer permitting that use.
 
 ## Deploy on Cloudflare Free after approval
 
@@ -81,7 +106,7 @@ See Cloudflare's [Workers limits](https://developers.cloudflare.com/workers/plat
 | --- | --- |
 | Public layout and synchronization | `client/app.js`, `client/layout.js`, `public/styles.css` |
 | Owner dashboard | `client/admin.js` |
-| Retailer lookup and request boundaries | `server/products.js` |
+| Retailer lookup and request boundaries | `server/products.js`, `server/retailers.js`, `server/productMetadata.js`, `server/productMarkup.js` |
 | Storage, sessions and routes | `server/media.js`, `server/data.js`, `server/auth.js`, `server/index.js` |
 | Database schema | `drizzle/` |
 | Build and integration checks | `scripts/`, `npm run check` |

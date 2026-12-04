@@ -44,7 +44,7 @@ export default {
       }
       error(404, 'Page not found.');
     } catch (failure) {
-      if (failure instanceof HttpError) return json({ error: failure.message }, failure.status);
+      if (failure instanceof HttpError) return json({ error: failure.message, code: failure.code }, failure.status);
       if (failure.message?.includes('JWL_RETIRED_MEDIA')) return json({ error: 'This image was removed in another edit. Upload it again.' }, 409);
       console.error('Wishlist request failed', failure.message);
       return json({ error: 'The wishlist could not complete this request. Try again shortly.' }, 503);
