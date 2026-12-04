@@ -1,5 +1,5 @@
 import { DEFAULT_SITE, DEFAULT_THEME } from '../shared/config.js';
-import { DecorationLayer } from './decorations.js';
+import { bindStillFrames, DecorationLayer } from './decorations.js';
 import { applyLayout, Footer, Header, Navigation, PersonalMessage } from './layout.js';
 import { ThemeProvider } from './theme.js';
 import { announce, api, bindImageFallback, html } from './ui.js';
@@ -24,9 +24,13 @@ function publicWishlist() {
   let connection = 'connecting';
   let refreshTimer;
   let failures = 0;
+  const mobile = matchMedia('(max-width: 650px)');
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
 
-  root.innerHTML = `<div class="site-shell"><div class="site-background"></div><div id="decor-layer"></div>
-    <div id="navigation"></div><main class="site-content" id="main"><div id="site-header"></div>
+  root.innerHTML = `<div class="site-shell"><div class="site-background"></div>
+    <div id="navigation"></div><main class="site-content" id="main">
+    <div class="decoration-stage" data-decoration-row="top" aria-hidden="true"></div><div id="site-header"></div>
+    <div class="decoration-stage" data-decoration-row="middle" aria-hidden="true"></div>
     <section class="catalog" aria-label="Wishlist items">
       <div id="categories"></div>
       <div class="catalog-toolbar"><div class="catalog-count"><span>INDEX</span><span class="count-slash">/</span><output id="count">—</output></div>
@@ -37,7 +41,7 @@ function publicWishlist() {
       </div><p id="catalog-status" class="catalog-status" role="status" hidden></p>
       <div id="wishlist-list" class="wishlist-list"></div>
       <p id="wishlist-reassurance" class="wishlist-reassurance" hidden>Desire ratings are just my personal preferences.</p>
-    </section><div id="site-footer"></div></main></div>`;
+    </section><div class="decoration-stage" data-decoration-row="bottom" aria-hidden="true"></div><div id="site-footer"></div></main></div>`;
   const $ = (selector) => root.querySelector(selector);
 
   function updateConnection(state) {
@@ -79,15 +83,23 @@ function publicWishlist() {
     bindImageFallback(list);
   }
 
+  function renderDecorations() {
+    const decorations = DecorationLayer(data.decorations, { mobile: mobile.matches, reducedMotion: motion.matches });
+    for (const [row, markup] of Object.entries(decorations)) {
+      const stage = $(`[data-decoration-row="${row}"]`);
+      stage.innerHTML = markup;
+      bindStillFrames(stage);
+    }
+  }
+
   function render() {
     ThemeProvider(document.documentElement, data.appearance.theme);
     applyLayout(root, data.layout);
     document.title = `${data.appearance.site.title} · ${data.appearance.site.theme_name}`;
-    const decorations = DecorationLayer(data.decorations);
     $('#navigation').innerHTML = Navigation(data.appearance.site);
-    $('#site-header').innerHTML = Header(data.appearance.site) + decorations.header + PersonalMessage(data.appearance.site);
-    $('#decor-layer').innerHTML = decorations.desktop;
-    $('#site-footer').innerHTML = decorations.footer + Footer(data.appearance.site, data.updated_at);
+    $('#site-header').innerHTML = Header(data.appearance.site) + PersonalMessage(data.appearance.site);
+    $('#site-footer').innerHTML = Footer(data.appearance.site, data.updated_at);
+    renderDecorations();
     if (!data.categories.some((category) => category.id === filters.category)) filters.category = '';
     $('.price-control').title = data.items.some((item) => item.currency !== 'CAD')
       ? 'Prices use their listed currency. Filters compare listed amounts.'
@@ -166,6 +178,8 @@ function publicWishlist() {
     }
   });
   render();
+  mobile.addEventListener('change', renderDecorations);
+  motion.addEventListener('change', renderDecorations);
   void refresh();
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) clearTimeout(refreshTimer);

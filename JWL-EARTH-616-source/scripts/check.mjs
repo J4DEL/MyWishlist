@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { DEFAULT_SITE, DEFAULT_THEME } from '../shared/config.js';
 import { matchingItems } from '../client/wishlist.js';
+import { DecorationLayer, decorationPlacement } from '../client/decorations.js';
 import { imageFileProblem } from '../client/image-upload.js';
 import { localRuntime } from './local-runtime.mjs';
 
@@ -126,12 +127,29 @@ try {
     asset_url: url, asset_type: type, name: 'Animated decoration', anchor: 'custom', x: 16, y: 87,
     size: 90, opacity: .7, visible: true, mobile_visible: true, display_order: 2,
   };
+  assert.deepEqual(decorationPlacement({ anchor: 'header', x: 0, y: 100 }), { row: 'top', x: 100, offset: 22 / 33 });
+  assert.deepEqual(decorationPlacement({ anchor: 'custom', x: 67, y: 50 }), { row: 'middle', x: 67, offset: .5 });
+  assert.deepEqual(decorationPlacement({ anchor: 'custom', x: 16, y: 100 }), { row: 'bottom', x: 16, offset: 1 });
+  const desktopOnly = { ...settings, mobile_visible: false };
+  assert.match(DecorationLayer([desktopOnly], { mobile: false, reducedMotion: false }).bottom, /<img /);
+  assert.equal(DecorationLayer([desktopOnly], { mobile: true, reducedMotion: false }).bottom, '');
+  for (const asset_type of ['image/gif', 'image/png', 'image/webp']) {
+    assert.match(DecorationLayer([{ ...settings, asset_type }], { mobile: true, reducedMotion: true }).bottom, /<canvas /);
+  }
+  await send('/api/admin/decorations', { method: 'POST', body: settings, expected: 401 });
   const { id: decorationId } = await (await send('/api/admin/decorations', {
     method: 'POST', owner: true, body: settings,
   })).json();
-  assert.equal((await read()).decorations[0].y, 87);
+  const [publishedDecoration] = (await read()).decorations;
+  assert.deepEqual(
+    [publishedDecoration.x, publishedDecoration.y, publishedDecoration.size, publishedDecoration.opacity, publishedDecoration.mobile_visible],
+    [16, 87, 90, .7, 1],
+  );
   await send('/api/admin/decorations/' + decorationId, {
-    method: 'PUT', owner: true, body: { ...settings, visible: false, size: 124 },
+    method: 'PUT', owner: true, body: { ...settings, size: 261 }, expected: 400,
+  });
+  await send('/api/admin/decorations/' + decorationId, {
+    method: 'PUT', owner: true, body: { ...settings, visible: false, size: 124, opacity: .37, mobile_visible: false },
   });
   assert.equal((await read()).decorations.length, 0);
 
@@ -143,6 +161,9 @@ try {
   assert.equal(restored.price, 7190);
   assert.equal(restored.notes, item.notes);
   assert.equal(restored.image_url, url);
+  const [storedDecoration] = (await (await send('/api/admin/data', { owner: true })).json()).decorations;
+  assert.deepEqual([storedDecoration.x, storedDecoration.y, storedDecoration.size, storedDecoration.opacity, storedDecoration.mobile_visible],
+    [16, 87, 124, .37, 0]);
   await send('/api/admin/decorations/' + decorationId, { method: 'DELETE', owner: true });
   await send(url);
   const { url: privateUpload } = await (await send('/api/admin/upload', { method: 'POST', owner: true, body: gif, expected: 201 })).json();

@@ -1,5 +1,5 @@
 import { ANCHORS, DEFAULT_SITE, DEFAULT_THEME, FONT_OPTIONS, PRIORITIES } from '../shared/config.js';
-import { bindDrag, DragPreview, setDragImage } from './decorations.js';
+import { bindDrag, coordinates, DragPreview, setDragImage } from './decorations.js';
 import { Footer, Header, PersonalMessage } from './layout.js';
 import { bindImageUpload, IMAGE_ACCEPT, imageUploadField, uploadImageFile } from './image-upload.js';
 import { ThemeProvider } from './theme.js';
@@ -8,10 +8,28 @@ import { priceLabel, Rank } from './wishlist.js';
 
 const sections = ['Wishlist', 'Appearance', 'Decorations', 'Settings'];
 const blankItem = { name: '', product_url: '', price: '', currency: 'CAD', category_id: '', priority: 3, notes: '', image_url: '' };
-const blankDecoration = { name: '', anchor: 'top-right', x: 100, y: 9, size: 96, opacity: 1, visible: true, mobile_visible: false, display_order: 0 };
+const blankDecoration = { name: '', anchor: 'top-right', x: 100, y: 9, size: 96, opacity: 1, visible: true, mobile_visible: true, display_order: 0 };
 
 function field(label, name, value, attributes = '') {
   return `<label class="field"><span>${label}</span><input name="${name}" value="${html(value)}" ${attributes}></label>`;
+}
+
+function decorationSetting(label, name, value, unit, min, max, step) {
+  const id = `decoration-${name}`;
+  const attributes = `min="${min}" max="${max}" step="${step}"`;
+  return `<div class="field decoration-setting">
+    <label for="${id}-slider">${label}</label><output data-display="${name}" aria-live="off">${value}${unit}</output>
+    <input type="range" id="${id}-slider" value="${value}" ${attributes}>
+    <input type="number" name="${name}" value="${value}" ${attributes} required
+      inputmode="${step === '1' ? 'numeric' : 'decimal'}" aria-label="${label} (${unit.trim()})">
+  </div>`;
+}
+
+function boundedNumber(input, previous) {
+  const value = input.valueAsNumber;
+  if (!Number.isFinite(value)) return previous;
+  const adjusted = input.step === '1' ? Math.round(value) : value;
+  return Math.max(Number(input.min), Math.min(Number(input.max), adjusted));
 }
 
 function selectField(label, name, selected, choices) {
@@ -360,15 +378,16 @@ export async function AdminDashboard(root) {
   function editDecoration(id) {
     const record = data.decorations.find((item) => item.id === id);
     const draft = { ...(record ?? blankDecoration) };
+    [draft.x, draft.y] = coordinates(draft);
     const dialog = openEditor(record ? 'Edit decoration' : 'Add decoration', `<form class="editor-form">
       ${field('Name', 'name', draft.name, 'required maxlength="70"')}${imageUploadField('Decoration image')}
-      ${DragPreview(draft)}
+      ${DragPreview()}
       <div class="form-grid triple">${selectField('Position', 'anchor', draft.anchor, Object.entries(ANCHORS))}
-      ${field('Horizontal %', 'x', draft.x, 'type="number" required min="0" max="100" step="1"')}
-      ${field('Vertical %', 'y', draft.y, 'type="number" required min="0" max="100" step="1"')}</div>
-      <small class="muted">Drag to set a custom position. Decorations stay in the margins on desktop and in dedicated rows on smaller screens.</small>
-      <div class="form-grid">${field('Size', 'size', draft.size, 'type="range" min="24" max="260" step="1"')}
-      ${field('Opacity', 'opacity', draft.opacity, 'type="range" min="0" max="1" step="0.05"')}</div>
+      ${field('Horizontal %', 'x', draft.x, 'type="number" required min="0" max="100" step="any" inputmode="decimal"')}
+      ${field('Vertical %', 'y', draft.y, 'type="number" required min="0" max="100" step="any" inputmode="decimal"')}</div>
+      <small class="muted">Drag the image in the scaled preview. Vertical position chooses a row above the title, above the wishlist, or by the footer.</small>
+      <div class="form-grid">${decorationSetting('Size', 'size', draft.size, ' px', 24, 260, '1')}
+      ${decorationSetting('Opacity', 'opacity_percent', +(draft.opacity * 100).toFixed(10), '%', 0, 100, 'any')}</div>
       <div class="form-grid">${field('Display order', 'display_order', draft.display_order, 'type="number" required min="0" max="999" step="1"')}
       <div class="checks"><label><input name="visible" type="checkbox" ${checked(draft.visible)}> Visible</label>
       <label><input name="mobile_visible" type="checkbox" ${checked(draft.mobile_visible)}> Show on mobile</label></div></div>
@@ -376,40 +395,71 @@ export async function AdminDashboard(root) {
       ${record ? '<button type="button" class="button danger" data-delete>Delete decoration</button>' : ''}</form>`);
     const form = dialog.querySelector('form');
     const preview = form.querySelector('[data-position-preview]');
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const uploader = bindImageUpload(form, dialog, {
       initial: { url: draft.asset_url, type: draft.asset_type },
       onSelect(file) {
         if (!form.elements.name.value) form.elements.name.value = file.name.replace(/\.[^.]+$/, '').slice(0, 70);
       },
       onPreview(url, temporary) {
-        setDragImage(preview, { ...draft, asset_url: url }, temporary);
+        setDragImage(preview, { ...draft, asset_url: url }, temporary, motion.matches);
       },
     });
-    const readValues = () => {
-      Object.assign(draft, formRecord(form), { visible: form.elements.visible.checked, mobile_visible: form.elements.mobile_visible.checked });
+    motion.addEventListener('change', uploader.preview);
+    dialog.addEventListener('close', () => motion.removeEventListener('change', uploader.preview), { once: true });
+
+    for (const [name, key, unit, scale] of [['size', 'size', ' px', 1], ['opacity_percent', 'opacity', '%', 100]]) {
+      const input = form.elements[name];
+      const slider = form.querySelector(`#decoration-${name}-slider`);
+      const display = form.querySelector(`[data-display="${name}"]`);
+      const update = (source) => {
+        const value = boundedNumber(source, +(draft[key] * scale).toFixed(10));
+        slider.value = value;
+        draft[key] = value / scale;
+        display.value = value + unit;
+        uploader.preview();
+        return value;
+      };
+      slider.addEventListener('input', () => { input.value = update(slider); });
+      input.addEventListener('input', () => update(input));
+      input.addEventListener('blur', () => { input.value = update(input); });
+    }
+
+    const writeCoordinates = (x, y) => {
+      draft.x = form.elements.x.value = x;
+      draft.y = form.elements.y.value = y;
       uploader.preview();
     };
-    form.addEventListener('input', (event) => {
-      if (['x', 'y'].includes(event.target.name)) form.elements.anchor.value = 'custom';
-      if (event.target.name !== 'file') readValues();
+    form.elements.anchor.addEventListener('change', () => {
+      draft.anchor = form.elements.anchor.value;
+      writeCoordinates(...coordinates(draft));
     });
+    for (const axis of ['x', 'y']) {
+      const input = form.elements[axis];
+      input.addEventListener('input', () => {
+        draft.anchor = form.elements.anchor.value = 'custom';
+        draft[axis] = boundedNumber(input, draft[axis]);
+        uploader.preview();
+      });
+      input.addEventListener('blur', () => { input.value = draft[axis]; });
+    }
     bindDrag(preview, (x, y) => {
-      form.elements.anchor.value = 'custom';
-      form.elements.x.value = x;
-      form.elements.y.value = y;
-      readValues();
+      draft.anchor = form.elements.anchor.value = 'custom';
+      writeCoordinates(x, y);
     }, () => draft);
     dialog.querySelector('[data-delete]')?.addEventListener('click', () => removeRecord('decorations', record, 'Decoration'));
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       void withForm(form, async () => {
-        readValues();
         status(form, 'Saving decoration…');
         const image = await uploader.resolve();
         if (!image.url) throw new Error('Choose a decoration image.');
-        draft.asset_url = image.url;
-        draft.asset_type = image.type;
-        await api('/api/admin/decorations' + (record ? '/' + record.id : ''), { method: record ? 'PUT' : 'POST', body: draft });
+        const body = {
+          ...draft, asset_url: image.url, asset_type: image.type,
+          name: form.elements.name.value, display_order: form.elements.display_order.value,
+          visible: form.elements.visible.checked, mobile_visible: form.elements.mobile_visible.checked,
+        };
+        await api('/api/admin/decorations' + (record ? '/' + record.id : ''), { method: record ? 'PUT' : 'POST', body });
         await reload('Decoration saved.');
       });
     });

@@ -1,4 +1,4 @@
-import { ANCHORS, mediaUrl } from '../shared/config.js';
+import { mediaUrl } from '../shared/config.js';
 import { html } from './ui.js';
 
 const anchorCoordinates = {
@@ -6,77 +6,126 @@ const anchorCoordinates = {
   header: [100, 22], footer: [0, 98],
 };
 
+const rows = [
+  { name: 'top', start: 0, end: 33 },
+  { name: 'middle', start: 33, end: 67 },
+  { name: 'bottom', start: 67, end: 100 },
+];
+
 export function coordinates(decoration) {
   return anchorCoordinates[decoration.anchor] ?? [Number(decoration.x), Number(decoration.y)];
 }
 
-function decorationImage(decoration) {
-  return `<img src="${html(mediaUrl(decoration.asset_url))}" alt="" draggable="false">`;
-}
-
-export function DecorationLayer(decorations) {
-  const visible = decorations.filter((item) => item.visible && mediaUrl(item.asset_url));
-  const images = visible.map((item) => {
-    const [x, y] = coordinates(item);
-    const left = x < 50;
-    const desktopCross = left ? x * 2 : (100 - x) * 2;
-    const motion = ['image/gif', 'image/webp', 'image/png'].includes(item.asset_type) ? 'potential-motion' : '';
-    return `<div class="decoration ${left ? 'rail-left' : 'rail-right'} ${motion}"
-      style="--cross:${desktopCross}%;--y:${y}%;--size:${Number(item.size)}px;--alpha:${Number(item.opacity)}">
-      ${decorationImage(item)}</div>`;
-  });
-  const mobile = (top) => visible.filter((item) => item.mobile_visible && (coordinates(item)[1] < 50) === top)
-    .map((item) => `<span class="${item.asset_type === 'image/jpeg' ? '' : 'potential-motion'}"
-      style="--size:${Number(item.size)}px;--alpha:${Number(item.opacity)}">${decorationImage(item)}</span>`).join('');
-  const upper = mobile(true);
-  const lower = mobile(false);
-  return {
-    desktop: images.length ? `<div class="decor-layer" aria-hidden="true">${images.join('')}</div>` : '',
-    header: upper ? `<div class="mobile-decorations" aria-hidden="true">${upper}</div>` : '',
-    footer: lower ? `<div class="mobile-decorations" aria-hidden="true">${lower}</div>` : '',
-  };
-}
-
-export function DragPreview(decoration) {
+export function decorationPlacement(decoration) {
   const [x, y] = coordinates(decoration);
+  const row = y < rows[1].start ? rows[0] : y < rows[2].start ? rows[1] : rows[2];
+  return { row: row.name, x, offset: (y - row.start) / (row.end - row.start) };
+}
+
+function imageMarkup(source, reducedMotion) {
+  return reducedMotion
+    ? `<canvas data-still-src="${html(source)}" aria-hidden="true"></canvas>`
+    : `<img src="${html(source)}" alt="" draggable="false">`;
+}
+
+export function bindStillFrames(root) {
+  for (const canvas of root.querySelectorAll('canvas[data-still-src]')) {
+    const image = new Image();
+    image.onload = () => {
+      if (!canvas.isConnected) return;
+      // Canvas uses the default image or first frame of an animated source.
+      const scale = Math.min(1, 520 / Math.max(image.naturalWidth, image.naturalHeight));
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
+    };
+    image.src = canvas.dataset.stillSrc;
+  }
+}
+
+export function DecorationLayer(decorations, { mobile, reducedMotion }) {
+  const markup = { top: [], middle: [], bottom: [] };
+  for (const item of decorations) {
+    const source = mediaUrl(item.asset_url);
+    if (!source || !item.visible || (mobile && !item.mobile_visible)) continue;
+    const { row, x, offset } = decorationPlacement(item);
+    markup[row].push(`<div class="decoration-slot" style="--x:${x}%;--offset:${offset};--size:${Number(item.size)}px;--alpha:${Number(item.opacity)}">
+      <div class="decoration-art">${imageMarkup(source, reducedMotion)}</div></div>`);
+  }
+  return Object.fromEntries(rows.map(({ name }) => [name, markup[name].join('')]));
+}
+
+export function DragPreview() {
   return `<div class="position-preview" data-position-preview>
-    <div class="preview-wire" aria-hidden="true"><div></div><div></div><div></div><div></div></div>
-    <button type="button" class="drag-decoration" data-drag aria-label="Move decoration. Use arrow keys or drag."
-      style="--x:${x}%;--y:${y}%;--size:${Number(decoration.size)}px;--alpha:${Number(decoration.opacity)}"
-      ${decoration.asset_url ? '' : 'hidden'}>${decoration.asset_url ? decorationImage(decoration) : ''}</button>
+    <div class="decoration-stage" data-row="top">
+      <div class="decoration-slot" data-drag-slot hidden>
+        <button type="button" class="decoration-art drag-decoration" data-drag aria-label="Move decoration. Use arrow keys or drag."></button>
+      </div>
+    </div>
+    <div class="preview-wire preview-header" aria-hidden="true"></div>
+    <div class="decoration-stage" data-row="middle"></div>
+    <div class="preview-wire preview-catalog" aria-hidden="true"></div>
+    <div class="decoration-stage" data-row="bottom"></div>
+    <div class="preview-wire preview-footer" aria-hidden="true"></div>
   </div>`;
 }
 
-export function setDragImage(preview, decoration, temporary = '') {
-  const button = preview.querySelector('[data-drag]');
-  const [x, y] = coordinates(decoration);
+export function setDragImage(preview, decoration, temporary, reducedMotion) {
+  const slot = preview.querySelector('[data-drag-slot]');
+  const button = slot.querySelector('[data-drag]');
+  const { row, x, offset } = decorationPlacement(decoration);
   const source = temporary || mediaUrl(decoration.asset_url);
-  button.hidden = !source;
-  if (button.querySelector('img')?.getAttribute('src') !== source) {
-    button.innerHTML = source ? `<img src="${html(source)}" alt="" draggable="false">` : '';
+  const stage = preview.querySelector(`[data-row="${row}"]`);
+  const focused = document.activeElement === button;
+  slot.hidden = !source;
+  if (slot.parentElement !== stage) {
+    stage.append(slot);
+    if (focused) button.focus({ preventScroll: true });
   }
-  button.style.setProperty('--x', x + '%');
-  button.style.setProperty('--y', y + '%');
-  button.style.setProperty('--size', Number(decoration.size) + 'px');
-  button.style.setProperty('--alpha', Number(decoration.opacity));
+  const shownSource = reducedMotion
+    ? button.querySelector('canvas')?.dataset.stillSrc
+    : button.querySelector('img')?.getAttribute('src');
+  if (shownSource !== source) {
+    button.innerHTML = source ? imageMarkup(source, reducedMotion) : '';
+    bindStillFrames(button);
+  }
+  preview.style.setProperty('--size', Number(decoration.size) + 'px');
+  slot.style.setProperty('--x', x + '%');
+  slot.style.setProperty('--offset', offset);
+  slot.style.setProperty('--alpha', Number(decoration.opacity));
 }
 
 export function bindDrag(preview, change, getDecoration) {
   const button = preview.querySelector('[data-drag]');
+  const stages = rows.map((row) => preview.querySelector(`[data-row="${row.name}"]`));
   const clamp = (value) => Math.max(0, Math.min(100, Math.round(value)));
-  let pointer;
-  const move = (event) => {
-    if (event.pointerId !== pointer) return;
-    const box = preview.getBoundingClientRect();
-    change(clamp((event.clientX - box.left) / box.width * 100), clamp((event.clientY - box.top) / box.height * 100));
-  };
+  let drag;
   button.addEventListener('pointerdown', (event) => {
-    pointer = event.pointerId;
-    button.setPointerCapture(pointer);
+    if (event.button !== 0 || drag) return;
+    const box = button.getBoundingClientRect();
+    drag = { id: event.pointerId, x: event.clientX - box.left, y: event.clientY - box.top };
+    preview.setPointerCapture(drag.id);
+    button.focus({ preventScroll: true });
+    event.preventDefault();
   });
-  button.addEventListener('pointermove', move);
-  button.addEventListener('pointerup', () => { pointer = undefined; });
-  button.addEventListener('lostpointercapture', () => { pointer = undefined; });
+  preview.addEventListener('pointermove', (event) => {
+    if (event.pointerId !== drag?.id) return;
+    const width = button.getBoundingClientRect().width;
+    const top = event.clientY - drag.y;
+    const bands = stages.map((stage, index) => {
+      const box = stage.getBoundingClientRect();
+      const travel = box.height - width;
+      const offset = Math.max(0, Math.min(travel, top - box.top));
+      return { box, row: rows[index], offset, travel, distance: Math.abs(top - box.top - offset) };
+    });
+    const band = bands.reduce((nearest, candidate) => candidate.distance < nearest.distance ? candidate : nearest);
+    const { box, row, offset, travel } = band;
+    const x = box.width > width ? clamp((event.clientX - drag.x - box.left) / (box.width - width) * 100) : 50;
+    // The last coordinate in each row must still resolve to that row.
+    const y = Math.min(row.end === 100 ? 100 : row.end - 1, Math.round(row.start + offset / travel * (row.end - row.start)));
+    change(x, y);
+  });
+  preview.addEventListener('lostpointercapture', () => { drag = undefined; });
   button.addEventListener('keydown', (event) => {
     const direction = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
     if (!direction) return;
