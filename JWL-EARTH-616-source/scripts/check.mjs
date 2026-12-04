@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { DEFAULT_SITE, DEFAULT_THEME } from '../shared/config.js';
 import { matchingItems } from '../client/wishlist.js';
+import { extractProduct, lookupUrl } from '../server/products.js';
 import { localRuntime } from './local-runtime.mjs';
 
 await import('./build.mjs');
@@ -128,6 +129,69 @@ try {
   assert.equal((await read()).items[0].category_id, null);
   await send('/api/admin/items/' + itemId, { method: 'DELETE', owner: true });
   assert.equal((await read()).items.length, 0);
+
+  const productUrl = 'https://www.bestbuy.ca/en-ca/product/test';
+  const retailerItem = { ...item, product_url: productUrl, category_id: null };
+  const ld = (value) => `<script type="application/ld+json">${JSON.stringify(value)}</script>`;
+  const product = {
+    '@type': ['Thing', 'Product'], name: 'Test product', image: { contentUrl: '/media/test.jpg' },
+    offers: { '@type': 'Offer', price: '49.99', priceCurrency: 'CAD', availability: 'https://schema.org/InStock' },
+  };
+  assert.equal(extractProduct(ld({ '@graph': [product] }), productUrl).price, 4999);
+  assert.equal(extractProduct(ld({ ...product, offers: { '@type': 'AggregateOffer', lowPrice: 1, priceCurrency: 'CAD' } }), productUrl).price, null);
+  assert.equal(extractProduct(ld({ ...product, offers: [{ price: 0, priceCurrency: 'CAD' }, { price: 2, priceCurrency: 'CAD' }] }), productUrl).price, null);
+  assert.equal(extractProduct(ld({ ...product, offers: { price: 0, priceCurrency: 'CAD' } }), productUrl).price, 0);
+  assert.equal(lookupUrl('https://www.bestbuy.ca:8500/path'), null);
+  assert.equal(lookupUrl('http://www.bestbuy.ca/path'), null);
+  assert.equal(lookupUrl('https://www.bestbuy.ca@other.test/path'), null);
+  assert.equal(lookupUrl('https://127.0.0.1/'), null);
+
+  const originalFetch = globalThis.fetch;
+  let fetched = 0;
+  globalThis.fetch = async (url, options) => {
+    assert.equal(options.redirect, 'error');
+    assert.equal(typeof options.signal.aborted, 'boolean');
+    assert.equal(new URL(url).hostname, 'www.bestbuy.ca');
+    fetched++;
+    if (url.endsWith('/redirect')) return new Response(null, { status: 302, headers: { location: 'https://other.test' } });
+    if (url.endsWith('/large')) return new Response(' '.repeat(256 * 1024) + ld(product), { headers: { 'content-type': 'text/html' } });
+    return new Response(ld(product), { headers: { 'content-type': 'text/html; charset=utf-8' } });
+  };
+  try {
+    const lookup = (url, extra = {}) => send('/api/admin/product-lookup', { method: 'POST', owner: true, body: { url }, ...extra });
+    await lookup(productUrl, { owner: false, expected: 401 });
+    await lookup('https://www.bestbuy.ca.other.test/path', { expected: 422 });
+    assert.equal(fetched, 0);
+    const result = await (await lookup(productUrl + '#fragment')).json();
+    assert.equal(result.name, 'Test product');
+    assert.equal(result.image_url, 'https://www.bestbuy.ca/media/test.jpg');
+    assert.equal(result.availability, 'In stock');
+    assert.equal(result.price, 4999);
+    const cached = await (await lookup(productUrl)).json();
+    assert.equal(cached.checked_at, result.checked_at);
+    assert.equal(fetched, 1);
+    await lookup(productUrl + '/redirect', { expected: 422 });
+    await lookup(productUrl + '/large', { expected: 422 });
+    const { id: parsedId } = await (await send('/api/admin/items', {
+      method: 'POST', owner: true, body: { ...retailerItem, availability: 'Check in store', price_checked_at: cached.checked_at },
+    })).json();
+    const refresh = (expected = 200) => send('/api/admin/price-refresh/' + parsedId, { method: 'POST', owner: true, expected });
+    assert.equal((await (await refresh()).json()).price, 4999);
+    const found = (await read()).items[0];
+    assert.equal(found.availability, 'Check in store');
+    assert.equal(found.price_checked_at, undefined);
+    const saved = (await (await send('/api/admin/data', { owner: true })).json()).items[0];
+    assert.equal(saved.price_checked_at, result.checked_at);
+    await send('/api/admin/items/' + parsedId, { method: 'PUT', owner: true, body: { ...retailerItem, price: 100, price_refresh_enabled: false } });
+    await refresh(409);
+    assert.equal((await read()).items[0].price, 10000);
+    const minute = Math.floor(Date.now() / 60000);
+    await environment.DB.prepare("UPDATE product_lookup_budget SET interval_start=?,count=24 WHERE scope='minute'").bind(minute).run();
+    await lookup(productUrl + '/limited', { expected: 429 });
+    await send('/api/admin/items/' + parsedId, { method: 'DELETE', owner: true });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
   await send('/api/auth/logout', { method: 'POST', owner: true });
   await send('/api/admin/data', { owner: true, expected: 401 });
   assert.equal((await send('/api/auth/login', { method: 'POST', body: credentials })).status, 200);
@@ -144,7 +208,7 @@ try {
   await send('/api/auth/setup', { method: 'POST', identity, body: { password: credentials.password } });
   await send('/api/auth/setup', { method: 'POST', identity, body: { password: credentials.password }, expected: 403 });
   await send('/api/auth/login', { method: 'POST', body: credentials });
-  console.log('Passed: public read, owner verification and sessions, write authorization, CRUD, filtering, live revisions, draft isolation, uploads, decoration deletion, and persistence.');
+  console.log('Passed: existing wishlist features, product metadata parsing, price refresh and overrides, cache, request bounds, and authorization.');
 } finally {
   await stream?.cancel();
   environment.close();

@@ -59,6 +59,7 @@ export async function AdminDashboard(root) {
   let search = '';
   let feedback = '';
   let activeTheme;
+  let refreshingAll = false;
 
   const $ = (selector) => root.querySelector(selector);
   root.innerHTML = '<main class="standalone" id="main"><a class="wordmark" href="/">✳ / J.WL</a><p>Checking owner access…</p></main>';
@@ -136,7 +137,10 @@ export async function AdminDashboard(root) {
   function renderWishlist() {
     const panel = $('#admin-section');
     panel.innerHTML = `<div class="section-heading"><div><h2>Wishlist</h2><p class="muted">Items appear on the public wishlist as soon as you save.</p></div>
-      <button class="button primary" data-edit-item>${icon('plus')} Add item</button></div>
+      <div class="wishlist-actions">
+        <button class="button" type="button" data-refresh-all ${refreshingAll || !data.items.some((item) => item.price_refresh_enabled) ? 'disabled' : ''}>Refresh all prices</button>
+        <button class="button primary" data-edit-item>${icon('plus')} Add item</button>
+      </div></div>
       <label class="field search-field"><span class="visually-hidden">Search items</span><input type="search" id="search-items" placeholder="Search items" value="${html(search)}"></label>
       <div class="manage-list" id="manage-items"></div>`;
     const showItems = () => {
@@ -152,6 +156,37 @@ export async function AdminDashboard(root) {
     };
     $('#search-items').addEventListener('input', (event) => { search = event.target.value; showItems(); });
     showItems();
+  }
+
+  async function refreshAllPrices(button) {
+    if (refreshingAll) return;
+    refreshingAll = true;
+    button.disabled = true;
+    const eligible = data.items.filter((item) => item.price_refresh_enabled);
+    let refreshed = 0;
+    let unavailable = 0;
+    let stop = '';
+    try {
+      for (const item of eligible) {
+        status(root, `Checking ${refreshed + unavailable + 1} of ${eligible.length} prices…`);
+        try {
+          await api('/api/admin/price-refresh/' + item.id, { method: 'POST' });
+          refreshed++;
+        } catch (failure) {
+          if (failure.status === 429 || failure.status === 401 || !failure.status) {
+            stop = failure.message;
+            break;
+          }
+          unavailable++;
+        }
+      }
+      await reload([`Prices refreshed ${refreshed} of ${eligible.length}.`,
+        unavailable ? `${unavailable} unavailable.` : '', stop].filter(Boolean).join(' '));
+    } finally {
+      refreshingAll = false;
+      const currentButton = $('[data-refresh-all]');
+      if (currentButton) currentButton.disabled = !data.items.some((item) => item.price_refresh_enabled);
+    }
   }
 
   function renderSettings() {
@@ -219,9 +254,18 @@ export async function AdminDashboard(root) {
     const categories = [['', 'Uncategorized'], ...data.categories.map((category) => [category.id, category.name])];
     const dialog = openEditor(record ? 'Edit item' : 'Add item', `<form class="editor-form">
       ${field('Product name', 'name', item.name, 'required maxlength="140"')}
-      ${field('Product link', 'product_url', item.product_url, 'type="url" required maxlength="2048"')}
+      <div class="product-link-field">
+        ${field('Product link', 'product_url', item.product_url, 'type="url" required maxlength="2048"')}
+        <button class="button" type="button" data-autofill>Auto-fill</button>
+      </div>
       <div class="form-grid triple">${field('Price', 'price', item.price, 'type="number" inputmode="decimal" min="0" max="10000000" step="0.01"')}
       ${field('Currency', 'currency', item.currency, 'required maxlength="3" pattern="[A-Za-z]{3}"')}${selectField('Category', 'category_id', item.category_id ?? '', categories)}</div>
+      ${field('Availability', 'availability', item.availability ?? '', 'maxlength="60" placeholder="Optional"')}
+      <div class="price-settings">
+        <label class="manual-price"><input type="checkbox" name="manual_price" ${checked(item.price_refresh_enabled === 0)}> Keep manual price</label>
+        ${record ? '<button class="button" type="button" data-refresh-price>Refresh price</button>' : ''}
+        <small class="muted" data-price-checked></small>
+      </div>
       <fieldset class="priority-field"><legend>Desire ranking</legend>
         <div class="priority-picker">${PRIORITIES.map((name, index) => `<label title="${html(name)}"><input type="radio" name="priority" value="${index + 1}" ${checked(item.priority === index + 1)}><span>${index + 1}</span></label>`).join('')}</div>
         <small data-priority-text>${html(PRIORITIES[item.priority - 1])}</small></fieldset>
@@ -234,6 +278,12 @@ export async function AdminDashboard(root) {
     const file = form.elements.file;
     const preview = form.querySelector('[data-image-preview]');
     let temporary;
+    let checkedAt = item.price_checked_at;
+    const showCheckedAt = () => {
+      const formatted = checkedAt ? new Date(checkedAt).toLocaleString() : 'Never';
+      form.querySelector('[data-price-checked]').textContent = 'Last successful price check · ' + formatted;
+    };
+    showCheckedAt();
     const updatePreview = () => {
       if (temporary) URL.revokeObjectURL(temporary);
       temporary = file.files[0] ? URL.createObjectURL(file.files[0]) : '';
@@ -242,6 +292,55 @@ export async function AdminDashboard(root) {
     };
     file.addEventListener('change', updatePreview);
     form.elements.image_url.addEventListener('input', updatePreview);
+    form.elements.product_url.addEventListener('input', () => {
+      checkedAt = form.elements.product_url.value.trim() === item.product_url ? item.price_checked_at : null;
+      showCheckedAt();
+    });
+    form.querySelector('[data-autofill]').addEventListener('click', () => {
+      const link = form.elements.product_url;
+      if (!link.value.trim() || !link.reportValidity()) {
+        status(form, 'Enter a valid product link.', 'error');
+        return;
+      }
+      void withForm(form, async () => {
+        const url = link.value.trim();
+        status(form, 'Looking up product details.');
+        const product = await api('/api/admin/product-lookup', { method: 'POST', body: { url } });
+        if (url !== link.value.trim()) {
+          status(form, 'The link changed. Use Auto-fill again for this link.');
+          return;
+        }
+        for (const name of ['name', 'image_url', 'availability']) {
+          if (product[name] && (name !== 'image_url' || !file.files[0])) form.elements[name].value = product[name];
+        }
+        if (product.checked_at && !form.elements.manual_price.checked) {
+          form.elements.price.value = (product.price / 100).toFixed(2);
+          form.elements.currency.value = product.currency;
+          checkedAt = product.checked_at;
+          showCheckedAt();
+        }
+        updatePreview();
+        status(form, product.checked_at ? 'Product details loaded. Review them before saving.' : 'Some details loaded. Enter the price manually.');
+      });
+    });
+    form.querySelector('[data-refresh-price]')?.addEventListener('click', () => {
+      void withForm(form, async () => {
+        if (form.elements.product_url.value.trim() !== item.product_url) throw new Error('Save the new product link before refreshing.');
+        if (form.elements.manual_price.checked || item.price_refresh_enabled === 0) {
+          throw new Error('To refresh this item, turn off Keep manual price and save.');
+        }
+        status(form, 'Checking the retailer price.');
+        const updated = await api('/api/admin/price-refresh/' + record.id, { method: 'POST' });
+        item.price_checked_at = checkedAt = updated.price_checked_at;
+        if (form.elements.product_url.value.trim() === item.product_url) {
+          form.elements.price.value = (updated.price / 100).toFixed(2);
+          form.elements.currency.value = updated.currency;
+          showCheckedAt();
+        }
+        Object.assign(record, updated);
+        status(form, 'Price checked and saved.');
+      });
+    });
     dialog.addEventListener('close', () => { if (temporary) URL.revokeObjectURL(temporary); }, { once: true });
     form.addEventListener('change', (event) => {
       if (event.target.name === 'priority') form.querySelector('[data-priority-text]').textContent = PRIORITIES[event.target.value - 1];
@@ -252,6 +351,8 @@ export async function AdminDashboard(root) {
       void withForm(form, async () => {
         status(form, 'Saving item…');
         const values = formRecord(form);
+        values.price_checked_at = checkedAt;
+        values.price_refresh_enabled = !form.elements.manual_price.checked;
         if (file.files[0]) {
           const upload = await sendFile(file.files[0]);
           form.elements.image_url.value = values.image_url = upload.url;
@@ -429,6 +530,8 @@ export async function AdminDashboard(root) {
     const button = event.target.closest('button');
     if (!button) return;
     const { dataset } = button;
+    if ('refreshAll' in dataset) return refreshAllPrices(button);
+    if (refreshingAll && !dataset.section) return;
     if (dataset.section) { section = dataset.section; feedback = ''; render(); }
     if ('editItem' in dataset) editItem(dataset.editItem);
     if ('editCategory' in dataset) editCategory(dataset.editCategory);

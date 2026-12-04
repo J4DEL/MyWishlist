@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 
 const assets = {};
 async function asset(file, path, type) {
@@ -17,6 +17,7 @@ const modules = [
   ['http', 'server/http.js'],
   ['validation', 'server/validation.js'],
   ['auth', 'server/auth.js'],
+  ['products', 'server/products.js'],
   ['data', 'server/data.js'],
   ['entrypoint', 'server/index.js'],
 ];
@@ -40,6 +41,4 @@ for (const [name, file] of modules) {
 }
 bundle.push('export default modules_entrypoint;');
 await mkdir('dist/server', { recursive: true });
-await mkdir('dist/.openai', { recursive: true });
 await writeFile('dist/server/index.js', bundle.join('\n\n'));
-await copyFile('.openai/hosting.json', 'dist/.openai/hosting.json');
