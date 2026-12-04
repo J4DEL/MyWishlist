@@ -5,9 +5,7 @@ import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { DEFAULT_SITE, DEFAULT_THEME } from '../shared/config.js';
 import { matchingItems } from '../client/wishlist.js';
-import { refreshPrices } from '../client/price-refresh.js';
-import { extractProduct } from '../server/productMetadata.js';
-import { lookupUrl } from '../server/products.js';
+import { imageFileProblem } from '../client/image-upload.js';
 import { localRuntime } from './local-runtime.mjs';
 
 await import('./build.mjs');
@@ -45,6 +43,14 @@ try {
   assert.equal((await read()).categories.length, 6);
   await send('/api/admin/data', { expected: 401 });
   await send('/api/admin/items', { method: 'POST', expected: 401 });
+  const dashboard = await (await send('/client/admin.js')).text();
+  assert.doesNotMatch(dashboard, /data-autofill|data-refresh-all|data-refresh-price/);
+  await send('/client/image-upload.js');
+  for (const type of ['image/png', 'image/jpeg', 'image/webp', 'image/gif']) {
+    assert.equal(imageFileProblem(new File(['fixture'], 'image', { type })), '');
+  }
+  assert.match(imageFileProblem(new File([], 'empty.gif', { type: 'image/gif' })), /empty/);
+  assert.match(imageFileProblem(new File(['fixture'], 'image.svg', { type: 'image/svg+xml' })), /PNG/);
   await send('/api/auth/setup', { method: 'POST', from: 'https://foreign.test', expected: 403 });
   const credentials = { email: 'owner@example.test', password: 'test account passphrase' };
   const setup = await send('/api/auth/setup', { method: 'POST', body: { ...credentials, code: config.OWNER_SETUP_CODE } });
@@ -84,6 +90,7 @@ try {
   const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
   await send('/api/admin/upload', { method: 'POST', body: gif, expected: 401 });
   await send('/api/admin/upload', { method: 'POST', body: new Uint8Array(20), owner: true, expected: 415 });
+  await send('/api/admin/upload', { method: 'POST', body: new Uint8Array(8 * 1024 * 1024 + 1), owner: true, expected: 413 });
   const { url, type } = await (await send('/api/admin/upload', { method: 'POST', owner: true, body: gif, expected: 201 })).json();
   await send(url, { expected: 404 });
   const theme = { site: { ...DEFAULT_SITE, title: 'CUSTOM TITLE' }, theme: { ...DEFAULT_THEME, background_image: url } };
@@ -95,6 +102,25 @@ try {
   assert.equal((await read()).appearance.site.title, 'CUSTOM TITLE');
   assert.ok((await read()).items.some((entry) => entry.id === itemId));
   assert.deepEqual(Buffer.from(await (await send(url)).arrayBuffer()), gif);
+
+  // An item saved by the older dashboard keeps its optional fields and media
+  // through a manual-only edit. Tracking endpoints are unavailable to owners.
+  const previousDetails = { original_price: 9999, availability: 'In stock', variant: 'Black',
+    price_checked_at: '2026-12-03T00:00:00.000Z' };
+  await environment.DB.prepare(`UPDATE wishlist_items SET original_price=?,availability=?,variant=?,price_checked_at=?,
+    image_url=? WHERE id=?`).bind(...Object.values(previousDetails), url, itemId).run();
+  const manual = { ...item, price: '71.90', priority: 4, image_url: url };
+  await send('/api/admin/items/' + itemId, { method: 'PUT', owner: true, body: manual });
+  const manuallyEdited = (await read()).items[0];
+  assert.equal(manuallyEdited.price, 7190);
+  assert.equal(manuallyEdited.image_url, url);
+  assert.equal(manuallyEdited.notes, item.notes);
+  const persistedDetails = await environment.DB.prepare(
+    'SELECT original_price,availability,variant,price_checked_at FROM wishlist_items WHERE id=?',
+  ).bind(itemId).first();
+  assert.deepEqual({ ...persistedDetails }, previousDetails);
+  await send('/api/admin/product-lookup', { method: 'POST', owner: true, body: { url: item.product_url }, expected: 404 });
+  await send('/api/admin/price-refresh/' + itemId, { method: 'POST', owner: true, expected: 404 });
 
   const settings = {
     asset_url: url, asset_type: type, name: 'Animated decoration', anchor: 'custom', x: 16, y: 87,
@@ -112,7 +138,11 @@ try {
   environment.close();
   environment = await localRuntime(directory, config);
   assert.equal((await (await send('/api/auth/session', { owner: true })).json()).authenticated, true);
-  assert.equal((await read()).items[0].priority, 4);
+  const restored = (await read()).items[0];
+  assert.equal(restored.priority, 4);
+  assert.equal(restored.price, 7190);
+  assert.equal(restored.notes, item.notes);
+  assert.equal(restored.image_url, url);
   await send('/api/admin/decorations/' + decorationId, { method: 'DELETE', owner: true });
   await send(url);
   const { url: privateUpload } = await (await send('/api/admin/upload', { method: 'POST', owner: true, body: gif, expected: 201 })).json();
@@ -127,105 +157,6 @@ try {
   await send('/api/admin/items/' + itemId, { method: 'DELETE', owner: true });
   assert.equal((await read()).items.length, 0);
 
-  const productUrl = 'https://www.bestbuy.ca/en-ca/product/test/12345678';
-  const retailerItem = { ...item, product_url: productUrl, category_id: null };
-  const ld = (value) => `<script type="application/ld+json">${JSON.stringify(value)}</script>`;
-  const product = {
-    '@type': ['Thing', 'Product'], name: 'Test product', image: { contentUrl: '/media/test.jpg' },
-    offers: { '@type': 'Offer', price: '49.99', priceCurrency: 'CAD', availability: 'https://schema.org/InStock' },
-  };
-  assert.equal(extractProduct(ld({ '@graph': [product] }), productUrl).price, 4999);
-  assert.equal(extractProduct(ld({ ...product, offers: { '@type': 'AggregateOffer', lowPrice: 1, priceCurrency: 'CAD' } }), productUrl).price, null);
-  assert.equal(extractProduct(ld({ ...product, offers: [{ price: 0, priceCurrency: 'CAD' }, { price: 2, priceCurrency: 'CAD' }] }), productUrl).price, null);
-  assert.equal(extractProduct(ld({ ...product, offers: { price: 0, priceCurrency: 'CAD' } }), productUrl).price, 0);
-  assert.equal(lookupUrl('https://www.bestbuy.ca:8500/path'), null);
-  assert.equal(lookupUrl('http://www.bestbuy.ca/path'), null);
-  assert.equal(lookupUrl('https://www.bestbuy.ca@other.test/path'), null);
-  assert.equal(lookupUrl('https://127.0.0.1/'), null);
-  const bulkCalls = [];
-  const bulk = await refreshPrices([
-    { id: 'saved', price_refresh_enabled: 1 }, { id: 'locked', price_refresh_enabled: 0 },
-    { id: 'unsupported', price_refresh_enabled: 1 }, { id: 'limited', price_refresh_enabled: 1 },
-    { id: 'unreached', price_refresh_enabled: 1 },
-  ], async (id) => {
-    bulkCalls.push(id);
-    if (id === 'unsupported') throw Object.assign(new Error('Unavailable'), { status: 422 });
-    if (id === 'limited') throw Object.assign(new Error('Try again later'), { status: 429 });
-  }, () => {});
-  assert.deepEqual(bulkCalls, ['saved', 'unsupported', 'limited']);
-  assert.deepEqual(bulk, { total: 4, refreshed: 1, unavailable: 1, stop: 'Try again later' });
-
-  const originalFetch = globalThis.fetch;
-  let fetched = 0;
-  globalThis.fetch = async (url, options) => {
-    assert.equal(options.redirect, 'manual');
-    assert.equal(typeof options.signal.aborted, 'boolean');
-    assert.equal(new URL(url).hostname, 'www.bestbuy.ca');
-    fetched++;
-    const fixture = new URL(url).searchParams.get('fixture');
-    if (fixture === 'redirect') return new Response(null, { status: 302, headers: { location: 'https://other.test' } });
-    if (fixture === 'safe') return new Response(null, { status: 302, headers: { location: productUrl } });
-    if (fixture === 'large') return new Response(' '.repeat(896 * 1024) + ld(product), { headers: { 'content-type': 'text/html' } });
-    if (fixture === 'late') return new Response(' '.repeat(300 * 1024) + ld(product), { headers: { 'content-type': 'text/html' } });
-    if (fixture === 'denied' || denyRefresh) return new Response(null, { status: 403 });
-    return new Response(ld(product), { headers: { 'content-type': 'text/html; charset=utf-8' } });
-  };
-  let denyRefresh = false;
-  try {
-    const lookup = (url, extra = {}) => send('/api/admin/product-lookup', { method: 'POST', owner: true, body: { url }, ...extra });
-    await lookup(productUrl, { owner: false, expected: 401 });
-    await lookup('https://www.bestbuy.ca.other.test/path', { expected: 422 });
-    assert.equal((await (await lookup('https://www.amazon.ca/dp/B000000000', { expected: 422 })).json()).code, 'unsupported_retailer');
-    assert.equal(fetched, 0);
-    await environment.DB.prepare('INSERT INTO product_lookup_cache VALUES(?,?,?)')
-      .bind(productUrl, JSON.stringify({ error: 'Legacy failure' }), Date.now() / 1000 + 300).run();
-    const result = await (await lookup(productUrl + '#fragment')).json();
-    assert.equal(result.name, 'Test product');
-    assert.equal(result.image_url, 'https://www.bestbuy.ca/media/test.jpg');
-    assert.equal(result.availability, 'In stock');
-    assert.equal(result.price, 4999);
-    const cached = await (await lookup(productUrl)).json();
-    assert.equal(cached.checked_at, result.checked_at);
-    assert.equal(fetched, 1);
-    for (const [fixture, code] of [['redirect', 'redirect_blocked'], ['large', 'metadata_limit'], ['denied', 'retailer_restricted']]) {
-      const failure = await (await lookup(productUrl + '?fixture=' + fixture, { expected: 422 })).json();
-      assert.equal(failure.code, code);
-    }
-    assert.equal((await (await lookup(productUrl + '?fixture=safe')).json()).price, 4999);
-    assert.equal((await (await lookup(productUrl + '?fixture=late')).json()).price, 4999);
-    const { id: parsedId } = await (await send('/api/admin/items', {
-      method: 'POST', owner: true, body: { ...retailerItem, availability: 'Check in store', original_price: '79.99', price_checked_at: cached.checked_at },
-    })).json();
-    const refresh = (expected = 200) => send('/api/admin/price-refresh/' + parsedId, { method: 'POST', owner: true, expected });
-    assert.equal((await (await refresh()).json()).price, 4999);
-    const found = (await read()).items[0];
-    assert.equal(found.availability, 'Check in store');
-    assert.equal(found.price_checked_at, undefined);
-    const saved = (await (await send('/api/admin/data', { owner: true })).json()).items[0];
-    assert.equal(saved.price_checked_at, result.checked_at);
-    assert.equal(saved.original_price, 7999);
-    await environment.DB.prepare('UPDATE product_lookup_cache SET expires_at=0 WHERE url=?').bind('metadata-v2:' + productUrl).run();
-    denyRefresh = true;
-    assert.equal((await (await refresh(422)).json()).code, 'retailer_restricted');
-    const retained = (await (await send('/api/admin/data', { owner: true })).json()).items[0];
-    assert.equal(retained.price, 4999);
-    assert.equal(retained.original_price, 7999);
-    assert.equal(retained.price_checked_at, result.checked_at);
-    denyRefresh = false;
-    await send('/api/admin/items/' + parsedId, { method: 'PUT', owner: true,
-      body: { ...retailerItem, price: 100, variant: 'Hand-picked model', price_refresh_enabled: false } });
-    await refresh(409);
-    assert.equal((await read()).items[0].price, 10000);
-    const edited = (await (await send('/api/admin/data', { owner: true })).json()).items[0];
-    assert.equal(edited.variant, 'Hand-picked model');
-    assert.equal(edited.price_checked_at, null);
-    const minute = Math.floor(Date.now() / 60000);
-    await environment.DB.prepare("UPDATE product_lookup_budget SET interval_start=?,count=24 WHERE scope='minute'").bind(minute).run();
-    await lookup(productUrl + '?fixture=limited', { expected: 429 });
-    await send('/api/admin/items/' + parsedId, { method: 'DELETE', owner: true });
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
   await send('/api/auth/logout', { method: 'POST', owner: true });
   await send('/api/admin/data', { owner: true, expected: 401 });
   assert.equal((await send('/api/auth/login', { method: 'POST', body: credentials })).status, 200);
@@ -295,7 +226,7 @@ try {
   assert.equal(await environment.DB.prepare('SELECT 1 FROM kv_media').first(), null);
   environment.FREE_OWNER_TOKEN_SHA256 = 'f'.repeat(64);
   await send('/api/admin/data', { owner: true, expected: 401 });
-  console.log('Passed: wishlist, product autofill, price overrides, cache, request bounds, conditional sync, Free owner credentials, KV GIFs, and persistence.');
+  console.log('Passed: manual wishlist, legacy data, request bounds, conditional sync, Free owner credentials, KV GIFs, and persistence.');
 } finally {
   environment.close();
   await rm(directory, { recursive: true, force: true });

@@ -1,7 +1,6 @@
 import { DEFAULT_CATEGORIES, DEFAULT_LAYOUT, DEFAULT_SITE, DEFAULT_THEME, IMAGE_TYPES, MAX_IMAGE_BYTES, MEDIA_PATH } from '../shared/config.js';
 import { body, error, json, readBytes } from './http.js';
 import { deleteImage, imageTypeInStorage, loadImage, storeImage } from './media.js';
-import { confirmedPriceCheck, productLookup, refreshItemPrice } from './products.js';
 import * as validate from './validation.js';
 
 const ID = /^[a-f0-9-]{36}$/;
@@ -26,8 +25,8 @@ export async function initialize(db) {
 
 export async function snapshot(db, owner = false) {
   const results = await db.batch([
-    db.prepare(owner ? 'SELECT * FROM wishlist_items ORDER BY created_at DESC,id'
-      : 'SELECT id,name,product_url,image_url,price,currency,category_id,priority,notes,availability,created_at,updated_at FROM wishlist_items ORDER BY created_at DESC,id'),
+    db.prepare(`SELECT id,name,product_url,image_url,price,currency,category_id,priority,notes,created_at,updated_at
+      FROM wishlist_items ORDER BY created_at DESC,id`),
     db.prepare('SELECT * FROM categories ORDER BY display_order,name'),
     db.prepare(owner ? 'SELECT * FROM appearance' : "SELECT * FROM appearance WHERE id='published'"),
     db.prepare(owner ? 'SELECT * FROM decorations ORDER BY display_order,id' : 'SELECT * FROM decorations WHERE visible=1 ORDER BY display_order,id'),
@@ -78,7 +77,7 @@ async function requireStoredImage(env, url, expectedType) {
 
 async function manageItems(request, env, id, input) {
   const db = env.DB;
-  const previous = id ? await db.prepare('SELECT * FROM wishlist_items WHERE id=?').bind(id).first() : null;
+  const previous = id ? await db.prepare('SELECT image_url FROM wishlist_items WHERE id=?').bind(id).first() : null;
   if (id && !previous) error(404, 'This item was already removed.');
   if (request.method === 'DELETE') {
     await db.prepare('DELETE FROM wishlist_items WHERE id=?').bind(id).run();
@@ -86,15 +85,6 @@ async function manageItems(request, env, id, input) {
     return json({ id });
   }
   const values = validate.item(input);
-  const availability = validate.text(input.availability ?? previous?.availability, 'Availability', 60);
-  const variant = validate.text(input.variant ?? previous?.variant, 'Variant', 120);
-  const originalPrice = input.original_price === undefined
-    ? (previous?.currency === values[4] ? previous.original_price : null)
-    : validate.originalPrice(input.original_price);
-  const priceRefreshEnabled = input.price_refresh_enabled === undefined
-    ? previous?.price_refresh_enabled ?? 1 : Number(input.price_refresh_enabled === true);
-  const checkedAt = await confirmedPriceCheck(db, values[1], input.price_checked_at, variant)
-    ?? (previous?.product_url === values[1] && previous.variant === variant ? previous.price_checked_at : null);
   await requireStoredImage(env, values[2]);
   if (input.category_id && !await db.prepare('SELECT 1 FROM categories WHERE id=?').bind(input.category_id).first()) {
     error(400, 'Choose an existing category.');
@@ -102,15 +92,13 @@ async function manageItems(request, env, id, input) {
   const itemId = id ?? crypto.randomUUID();
   if (previous) {
     const result = await db.prepare(`UPDATE wishlist_items SET name=?,product_url=?,image_url=?,price=?,
-      currency=?,category_id=?,priority=?,notes=?,availability=?,price_checked_at=?,price_refresh_enabled=?,original_price=?,variant=?,
-      updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? RETURNING id`)
-      .bind(...values, availability, checkedAt, priceRefreshEnabled, originalPrice, variant, itemId).first();
+      currency=?,category_id=?,priority=?,notes=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE id=? RETURNING id`).bind(...values, itemId).first();
     if (!result) error(404, 'This item was already removed.');
     if (previous.image_url !== values[2]) await cleanup(env, previous.image_url);
   } else {
-    await db.prepare(`INSERT INTO wishlist_items(name,product_url,image_url,price,currency,category_id,priority,notes,
-      availability,price_checked_at,price_refresh_enabled,original_price,variant,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .bind(...values, availability, checkedAt, priceRefreshEnabled, originalPrice, variant, itemId).run();
+    await db.prepare(`INSERT INTO wishlist_items(name,product_url,image_url,price,currency,category_id,priority,notes,id)
+      VALUES(?,?,?,?,?,?,?,?,?)`).bind(...values, itemId).run();
   }
   return json({ id: itemId });
 }
@@ -222,12 +210,6 @@ export async function adminData(path, request, env) {
   const method = request.method;
   if (section === 'data' && !id && method === 'GET') return json(await snapshot(env.DB, true));
   if (section === 'upload' && !id && method === 'POST') return upload(request, env);
-  if (section === 'product-lookup' && !id && method === 'POST') {
-    const metadata = await productLookup(env.DB, (await body(request)).url);
-    if (metadata.error) error(422, metadata.error, metadata.code);
-    return json(metadata);
-  }
-  if (section === 'price-refresh' && ID.test(id ?? '') && method === 'POST') return refreshItemPrice(env.DB, id);
   if (section === 'appearance' && ['draft', 'published'].includes(id) && method === 'PUT') return manageAppearance(request, env, id);
   const handlers = {
     items: (input) => manageItems(request, env, id, input),

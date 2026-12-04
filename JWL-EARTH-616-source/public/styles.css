@@ -35,10 +35,6 @@ h1, h2, h3, p { margin: 0; }
 .visually-hidden, .skip-link:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .skip-link:focus { position: fixed; top: 8px; left: 8px; z-index: 10; padding: 10px; background: var(--card); }
 .muted { color: var(--muted); }
-.wishlist-actions, .price-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.product-link-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
-.price-settings small { flex-basis: 100%; }
-.manual-price { display: inline-flex; align-items: center; gap: 6px; }
 .site-shell { position: relative; min-height: 100vh; isolation: isolate; overflow: clip; }
 .site-background {
   position: absolute; inset: 0; z-index: -1; pointer-events: none;
@@ -249,7 +245,15 @@ dialog::backdrop { background: #000a; }
 .priority-picker input:checked + span { border-color: var(--accent); color: var(--text); background: color-mix(in srgb, var(--accent) 22%, var(--background)); }
 .priority-picker input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 .image-controls { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 12px; }
-.image-controls > div:nth-child(2) { display: grid; gap: 8px; }
+.image-controls-fields, .image-upload { display: grid; min-width: 0; gap: 8px; }
+.image-drop-zone { border: 1px dashed var(--border); border-radius: 8px; padding: 10px; min-width: 0; }
+.image-drop-zone[data-drag-over] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--background));
+}
+.image-drop-zone input[type=file] { color: transparent; }
+.image-selection { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.image-selection small { min-width: 0; overflow-wrap: anywhere; }
 .appearance-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 19px; align-items: start; }
 .colour-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(85px, 1fr)); gap: 10px; }
 .theme-preview-wrap { position: sticky; top: 15px; display: grid; gap: 9px; }

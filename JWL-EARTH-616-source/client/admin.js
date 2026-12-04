@@ -1,13 +1,12 @@
-import { ANCHORS, DEFAULT_SITE, DEFAULT_THEME, FONT_OPTIONS, IMAGE_TYPES, MAX_IMAGE_BYTES, PRIORITIES } from '../shared/config.js';
+import { ANCHORS, DEFAULT_SITE, DEFAULT_THEME, FONT_OPTIONS, PRIORITIES } from '../shared/config.js';
 import { bindDrag, DragPreview, setDragImage } from './decorations.js';
 import { Footer, Header, PersonalMessage } from './layout.js';
-import { refreshPrices } from './price-refresh.js';
+import { bindImageUpload, IMAGE_ACCEPT, imageUploadField, uploadImageFile } from './image-upload.js';
 import { ThemeProvider } from './theme.js';
 import { announce, api, bindImageFallback, html, icon, options, status, thumbnail, withForm } from './ui.js';
 import { priceLabel, Rank } from './wishlist.js';
 
 const sections = ['Wishlist', 'Appearance', 'Decorations', 'Settings'];
-const acceptedImages = IMAGE_TYPES.join(',');
 const blankItem = { name: '', product_url: '', price: '', currency: 'CAD', category_id: '', priority: 3, notes: '', image_url: '' };
 const blankDecoration = { name: '', anchor: 'top-right', x: 100, y: 9, size: 96, opacity: 1, visible: true, mobile_visible: false, display_order: 0 };
 
@@ -25,7 +24,7 @@ function area(label, name, value, limit) {
 }
 
 function fileField(label) {
-  return `<label class="field"><span>${label}</span><input type="file" name="file" accept="${acceptedImages}"><small>PNG, JPEG, GIF or WebP up to 8 MB</small></label>`;
+  return `<label class="field"><span>${label}</span><input type="file" name="file" accept="${IMAGE_ACCEPT}"><small>PNG, JPEG, GIF or WebP up to 8 MB</small></label>`;
 }
 
 function notice() {
@@ -39,11 +38,6 @@ function buttons(label, cancel = true) {
 
 function checked(condition) {
   return condition ? 'checked' : '';
-}
-
-async function sendFile(file) {
-  if (!IMAGE_TYPES.includes(file.type) || file.size > MAX_IMAGE_BYTES) throw new Error('Choose a PNG, JPEG, GIF or WebP image up to 8 MB.');
-  return api('/api/admin/upload', { method: 'POST', body: file, headers: { 'content-type': file.type } });
 }
 
 function formRecord(form) {
@@ -60,7 +54,6 @@ export async function AdminDashboard(root) {
   let search = '';
   let feedback = '';
   let activeTheme;
-  let refreshingAll = false;
 
   const $ = (selector) => root.querySelector(selector);
   root.innerHTML = '<main class="standalone" id="main"><a class="wordmark" href="/">✳ / J.WL</a><p>Checking owner access…</p></main>';
@@ -138,10 +131,7 @@ export async function AdminDashboard(root) {
   function renderWishlist() {
     const panel = $('#admin-section');
     panel.innerHTML = `<div class="section-heading"><div><h2>Wishlist</h2><p class="muted">Items appear on the public wishlist as soon as you save.</p></div>
-      <div class="wishlist-actions">
-        <button class="button" type="button" data-refresh-all ${refreshingAll || !data.items.some((item) => item.price_refresh_enabled) ? 'disabled' : ''}>Refresh all prices</button>
-        <button class="button primary" data-edit-item>${icon('plus')} Add item</button>
-      </div></div>
+      <button class="button primary" data-edit-item>${icon('plus')} Add item</button></div>
       <label class="field search-field"><span class="visually-hidden">Search items</span><input type="search" id="search-items" placeholder="Search items" value="${html(search)}"></label>
       <div class="manage-list" id="manage-items"></div>`;
     const showItems = () => {
@@ -157,25 +147,6 @@ export async function AdminDashboard(root) {
     };
     $('#search-items').addEventListener('input', (event) => { search = event.target.value; showItems(); });
     showItems();
-  }
-
-  async function refreshAllPrices(button) {
-    if (refreshingAll) return;
-    refreshingAll = true;
-    button.disabled = true;
-    try {
-      const { total, refreshed, unavailable, stop } = await refreshPrices(
-        data.items,
-        (id) => api('/api/admin/price-refresh/' + id, { method: 'POST' }),
-        (current, count) => status(root, `Checking ${current} of ${count} prices…`),
-      );
-      await reload([`Prices refreshed ${refreshed} of ${total}.`,
-        unavailable ? `${unavailable} unavailable.` : '', stop].filter(Boolean).join(' '));
-    } finally {
-      refreshingAll = false;
-      const currentButton = $('[data-refresh-all]');
-      if (currentButton) currentButton.disabled = !data.items.some((item) => item.price_refresh_enabled);
-    }
   }
 
   function renderSettings() {
@@ -204,6 +175,9 @@ export async function AdminDashboard(root) {
     if (dialog.open) dialog.close();
     dialog.innerHTML = `<div class="dialog-heading"><h2 id="editor-title">${html(title)}</h2>
       <button class="settings-link" type="button" aria-label="Close editor" data-close>${icon('close')}</button></div>${contents}`;
+    dialog.oncancel = (event) => {
+      if (dialog.querySelector('form')?.dataset.busy) event.preventDefault();
+    };
     dialog.showModal();
     return dialog;
   }
@@ -239,114 +213,37 @@ export async function AdminDashboard(root) {
 
   function editItem(id) {
     const record = data.items.find((item) => item.id === id);
-    const item = { ...(record ?? blankItem), price: record?.price == null ? '' : (record.price / 100).toFixed(2),
-      original_price: record?.original_price == null ? '' : (record.original_price / 100).toFixed(2) };
+    const item = { ...(record ?? blankItem), price: record?.price == null ? '' : (record.price / 100).toFixed(2) };
     const categories = [['', 'Uncategorized'], ...data.categories.map((category) => [category.id, category.name])];
     const dialog = openEditor(record ? 'Edit item' : 'Add item', `<form class="editor-form">
       ${field('Product name', 'name', item.name, 'required maxlength="140"')}
-      <div class="product-link-field">
-        ${field('Product link', 'product_url', item.product_url, 'type="url" required maxlength="2048"')}
-        <button class="button" type="button" data-autofill>Auto-fill</button>
-      </div>
-      <div class="form-grid triple">${field('Price', 'price', item.price, 'type="number" inputmode="decimal" min="0" max="10000000" step="0.01"')}
-      ${field('Currency', 'currency', item.currency, 'required maxlength="3" pattern="[A-Za-z]{3}"')}${selectField('Category', 'category_id', item.category_id ?? '', categories)}</div>
+      ${field('Product link', 'product_url', item.product_url, 'type="url" required maxlength="2048"')}
       <div class="form-grid triple">
-        ${field('Original price', 'original_price', item.original_price, 'type="number" inputmode="decimal" min="0" max="10000000" step="0.01" placeholder="Optional"')}
-        ${field('Selected variant', 'variant', item.variant ?? '', 'maxlength="120" placeholder="Optional"')}
-        ${field('Availability', 'availability', item.availability ?? '', 'maxlength="60" placeholder="Optional"')}
-      </div>
-      <div class="price-settings">
-        <label class="manual-price"><input type="checkbox" name="manual_price" ${checked(item.price_refresh_enabled === 0)}> Keep manual price</label>
-        ${record ? '<button class="button" type="button" data-refresh-price>Refresh price</button>' : ''}
-        <small class="muted" data-price-checked></small>
+        ${field('Price', 'price', item.price, 'type="number" inputmode="decimal" min="0" max="10000000" step="0.01"')}
+        ${field('Currency', 'currency', item.currency, 'required maxlength="3" pattern="[A-Za-z]{3}"')}
+        ${selectField('Category', 'category_id', item.category_id ?? '', categories)}
       </div>
       <fieldset class="priority-field"><legend>Desire ranking</legend>
         <div class="priority-picker">${PRIORITIES.map((name, index) => `<label title="${html(name)}"><input type="radio" name="priority" value="${index + 1}" ${checked(item.priority === index + 1)}><span>${index + 1}</span></label>`).join('')}</div>
         <small data-priority-text>${html(PRIORITIES[item.priority - 1])}</small></fieldset>
-      <div class="image-controls"><div data-image-preview>${thumbnail(item.image_url)}</div><div>
-      ${fileField('Upload product image')}${field('Or use an image link', 'image_url', item.image_url, 'maxlength="2048" placeholder="https://"')}</div></div>
+      <div class="image-controls"><div data-image-preview></div><div class="image-controls-fields">
+        ${imageUploadField('Product image')}
+        ${field('Or use an image link', 'image_url', item.image_url, 'maxlength="2048" placeholder="https://"')}
+      </div></div>
       ${area('Notes', 'notes', item.notes, 1600)}
       ${buttons(record ? 'Save changes' : 'Add item')}
       ${record ? '<button class="button danger" type="button" data-delete>Delete item</button>' : ''}</form>`);
     const form = dialog.querySelector('form');
-    const file = form.elements.file;
     const preview = form.querySelector('[data-image-preview]');
-    let temporary;
-    let checkedAt = item.price_checked_at;
-    const showCheckedAt = () => {
-      const formatted = checkedAt ? new Date(checkedAt).toLocaleString() : 'Never';
-      form.querySelector('[data-price-checked]').textContent = 'Last successful price check · ' + formatted;
-    };
-    showCheckedAt();
-    const updatePreview = () => {
-      if (temporary) URL.revokeObjectURL(temporary);
-      temporary = file.files[0] ? URL.createObjectURL(file.files[0]) : '';
-      preview.innerHTML = temporary ? `<span class="thumb"><img src="${html(temporary)}" alt="Product image preview"></span>` : thumbnail(form.elements.image_url.value);
-      bindImageFallback(preview);
-    };
-    file.addEventListener('change', updatePreview);
-    form.elements.image_url.addEventListener('input', updatePreview);
-    form.elements.product_url.addEventListener('input', () => {
-      checkedAt = form.elements.product_url.value.trim() === item.product_url &&
-        form.elements.variant.value.trim() === (item.variant ?? '') ? item.price_checked_at : null;
-      showCheckedAt();
+    const uploader = bindImageUpload(form, dialog, {
+      urlInput: form.elements.image_url,
+      onPreview(url, temporary) {
+        preview.innerHTML = temporary
+          ? `<span class="thumb"><img src="${html(temporary)}" alt="Product image preview"></span>`
+          : thumbnail(url);
+        bindImageFallback(preview);
+      },
     });
-    form.elements.variant.addEventListener('input', () => {
-      checkedAt = null;
-      showCheckedAt();
-    });
-    form.querySelector('[data-autofill]').addEventListener('click', () => {
-      const link = form.elements.product_url;
-      if (!link.value.trim() || !link.reportValidity()) {
-        status(form, 'Enter a valid product link.', 'error');
-        return;
-      }
-      void withForm(form, async () => {
-        const url = link.value.trim();
-        status(form, 'Looking up product details.');
-        const product = await api('/api/admin/product-lookup', { method: 'POST', body: { url } });
-        if (url !== link.value.trim()) {
-          status(form, 'The link changed. Use Auto-fill again for this link.');
-          return;
-        }
-        for (const name of ['name', 'image_url', 'availability', 'variant']) {
-          if (product[name] && (name !== 'image_url' || !file.files[0])) form.elements[name].value = product[name];
-        }
-        if (product.checked_at && !form.elements.manual_price.checked) {
-          const changedCurrency = form.elements.currency.value.toUpperCase() !== product.currency;
-          form.elements.price.value = (product.price / 100).toFixed(2);
-          if (product.original_price != null) {
-            form.elements.original_price.value = (product.original_price / 100).toFixed(2);
-          } else if (changedCurrency) {
-            form.elements.original_price.value = '';
-          }
-          form.elements.currency.value = product.currency;
-          checkedAt = product.checked_at;
-          showCheckedAt();
-        }
-        updatePreview();
-        status(form, product.diagnostic?.message ?? 'Product details loaded. Review them before saving.');
-      });
-    });
-    form.querySelector('[data-refresh-price]')?.addEventListener('click', () => {
-      void withForm(form, async () => {
-        if (form.elements.product_url.value.trim() !== item.product_url) throw new Error('Save the new product link before refreshing.');
-        if (form.elements.manual_price.checked || item.price_refresh_enabled === 0) {
-          throw new Error('To refresh this item, turn off Keep manual price and save.');
-        }
-        status(form, 'Checking the retailer price.');
-        const updated = await api('/api/admin/price-refresh/' + record.id, { method: 'POST' });
-        item.price_checked_at = checkedAt = updated.price_checked_at;
-        if (form.elements.product_url.value.trim() === item.product_url) {
-          form.elements.price.value = (updated.price / 100).toFixed(2);
-          form.elements.currency.value = updated.currency;
-          showCheckedAt();
-        }
-        Object.assign(record, updated);
-        status(form, 'Price checked and saved.');
-      });
-    });
-    dialog.addEventListener('close', () => { if (temporary) URL.revokeObjectURL(temporary); }, { once: true });
     form.addEventListener('change', (event) => {
       if (event.target.name === 'priority') form.querySelector('[data-priority-text]').textContent = PRIORITIES[event.target.value - 1];
     });
@@ -356,13 +253,7 @@ export async function AdminDashboard(root) {
       void withForm(form, async () => {
         status(form, 'Saving item…');
         const values = formRecord(form);
-        values.price_checked_at = checkedAt;
-        values.price_refresh_enabled = !form.elements.manual_price.checked;
-        if (file.files[0]) {
-          const upload = await sendFile(file.files[0]);
-          form.elements.image_url.value = values.image_url = upload.url;
-          file.value = '';
-        }
+        values.image_url = (await uploader.resolve()).url;
         await api('/api/admin/items' + (record ? '/' + record.id : ''), { method: record ? 'PUT' : 'POST', body: values });
         await reload(record ? 'Item updated.' : 'Item added.');
       });
@@ -452,7 +343,7 @@ export async function AdminDashboard(root) {
         readFields();
         status(form, 'Saving appearance…');
         if (form.elements.file.files[0]) {
-          const uploaded = await sendFile(form.elements.file.files[0]);
+          const uploaded = await uploadImageFile(form.elements.file.files[0]);
           activeTheme.theme.background_image = form.elements.background_image.value = uploaded.url;
           form.elements.file.value = '';
           if (localImage) URL.revokeObjectURL(localImage);
@@ -470,7 +361,7 @@ export async function AdminDashboard(root) {
     const record = data.decorations.find((item) => item.id === id);
     const draft = { ...(record ?? blankDecoration) };
     const dialog = openEditor(record ? 'Edit decoration' : 'Add decoration', `<form class="editor-form">
-      ${field('Name', 'name', draft.name, 'required maxlength="70"')}${fileField(record ? 'Replace image' : 'Decoration image')}
+      ${field('Name', 'name', draft.name, 'required maxlength="70"')}${imageUploadField('Decoration image')}
       ${DragPreview(draft)}
       <div class="form-grid triple">${selectField('Position', 'anchor', draft.anchor, Object.entries(ANCHORS))}
       ${field('Horizontal %', 'x', draft.x, 'type="number" required min="0" max="100" step="1"')}
@@ -485,24 +376,23 @@ export async function AdminDashboard(root) {
       ${record ? '<button type="button" class="button danger" data-delete>Delete decoration</button>' : ''}</form>`);
     const form = dialog.querySelector('form');
     const preview = form.querySelector('[data-position-preview]');
-    let temporary = '';
+    const uploader = bindImageUpload(form, dialog, {
+      initial: { url: draft.asset_url, type: draft.asset_type },
+      onSelect(file) {
+        if (!form.elements.name.value) form.elements.name.value = file.name.replace(/\.[^.]+$/, '').slice(0, 70);
+      },
+      onPreview(url, temporary) {
+        setDragImage(preview, { ...draft, asset_url: url }, temporary);
+      },
+    });
     const readValues = () => {
       Object.assign(draft, formRecord(form), { visible: form.elements.visible.checked, mobile_visible: form.elements.mobile_visible.checked });
-      setDragImage(preview, draft, temporary);
+      uploader.preview();
     };
     form.addEventListener('input', (event) => {
       if (['x', 'y'].includes(event.target.name)) form.elements.anchor.value = 'custom';
       if (event.target.name !== 'file') readValues();
     });
-    form.elements.file.addEventListener('change', () => {
-      if (temporary) URL.revokeObjectURL(temporary);
-      temporary = form.elements.file.files[0] ? URL.createObjectURL(form.elements.file.files[0]) : '';
-      if (form.elements.file.files[0] && !form.elements.name.value) {
-        form.elements.name.value = form.elements.file.files[0].name.replace(/\.[^.]+$/, '').slice(0, 70);
-      }
-      readValues();
-    });
-    dialog.addEventListener('close', () => { if (temporary) URL.revokeObjectURL(temporary); }, { once: true });
     bindDrag(preview, (x, y) => {
       form.elements.anchor.value = 'custom';
       form.elements.x.value = x;
@@ -515,16 +405,10 @@ export async function AdminDashboard(root) {
       void withForm(form, async () => {
         readValues();
         status(form, 'Saving decoration…');
-        if (form.elements.file.files[0]) {
-          const uploaded = await sendFile(form.elements.file.files[0]);
-          draft.asset_url = uploaded.url;
-          draft.asset_type = uploaded.type;
-          form.elements.file.value = '';
-          if (temporary) URL.revokeObjectURL(temporary);
-          temporary = '';
-          setDragImage(preview, draft);
-        }
-        if (!draft.asset_url) throw new Error('Choose a decoration image.');
+        const image = await uploader.resolve();
+        if (!image.url) throw new Error('Choose a decoration image.');
+        draft.asset_url = image.url;
+        draft.asset_type = image.type;
         await api('/api/admin/decorations' + (record ? '/' + record.id : ''), { method: record ? 'PUT' : 'POST', body: draft });
         await reload('Decoration saved.');
       });
@@ -535,13 +419,14 @@ export async function AdminDashboard(root) {
     const button = event.target.closest('button');
     if (!button) return;
     const { dataset } = button;
-    if ('refreshAll' in dataset) return refreshAllPrices(button);
-    if (refreshingAll && !dataset.section) return;
     if (dataset.section) { section = dataset.section; feedback = ''; render(); }
     if ('editItem' in dataset) editItem(dataset.editItem);
     if ('editCategory' in dataset) editCategory(dataset.editCategory);
     if ('editDecoration' in dataset) editDecoration(dataset.editDecoration);
-    if ('close' in dataset) $('#editor').close();
+    if ('close' in dataset) {
+      const dialog = $('#editor');
+      if (!dialog.querySelector('form')?.dataset.busy) dialog.close();
+    }
     if ('copyUrl' in dataset) {
       try { await navigator.clipboard.writeText(location.origin); status(root, 'Public link copied.'); }
       catch { status(root, 'Select the public link above to copy it manually.'); }
