@@ -54,7 +54,6 @@ h1, h2, h3, p { margin: 0; }
 .connection { display: flex; align-items: center; gap: 9px; color: var(--muted); font: .75rem var(--font-mono); letter-spacing: .075em; text-transform: uppercase; }
 .connection i { height: 7px; width: 7px; border-radius: 100%; background: var(--inactive); }
 .connection[data-state=live] i { background: #54d797; }
-.connection[data-state=refreshing] i { background: #e1ae66; }
 .connection[data-state=offline] i { background: var(--accent); }
 .settings-link {
   display: inline-grid; place-items: center; width: 42px; height: 42px; flex: none;

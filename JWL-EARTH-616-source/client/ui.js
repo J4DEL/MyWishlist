@@ -41,6 +41,7 @@ export async function api(path, options = {}) {
     body = JSON.stringify(body);
   }
   const response = await fetch(path, { ...options, credentials: 'same-origin', headers, body });
+  if (response.status === 204) return null;
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(new Error(result.error ?? 'The server is temporarily unavailable.'), { status: response.status });
   return result;

@@ -5,6 +5,17 @@ const encoder = new TextEncoder();
 const SESSION_AGE = 60 * 60 * 24 * 14;
 const SALT_PATTERN = /^[0-9a-f]{32}$/;
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const FREE_TOKEN = /^[A-Za-z0-9_-]{64}$/;
+
+function freeConfiguration(env) {
+  if (env.JWL_AUTH_MODE !== 'free-token') return null;
+  const email = env.FREE_OWNER_EMAIL?.trim().toLowerCase();
+  const verifier = env.FREE_OWNER_TOKEN_SHA256?.trim().toLowerCase();
+  if (!emailPattern.test(email ?? '') || !/^[a-f0-9]{64}$/.test(verifier ?? '')) {
+    error(503, 'Owner access is awaiting authentication configuration.');
+  }
+  return { email, verifier };
+}
 
 function hostedOwner(request, env) {
   const email = env.SITES_OWNER_EMAIL?.trim().toLowerCase();
@@ -59,6 +70,12 @@ async function digest(value) {
   return hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
 }
 
+function sessionDigest(env, token) {
+  const mode = env.JWL_AUTH_MODE === 'free-token'
+    ? `${env.FREE_OWNER_EMAIL}:${env.FREE_OWNER_TOKEN_SHA256}:` : '';
+  return digest(`${env.SESSION_SECRET}:${mode}${token}`);
+}
+
 function passwordHash(password, salt) {
   return new Promise((resolve, reject) => {
     pbkdf2(password, fromHex(salt), 600_000, 32, 'sha256', (failure, hash) => {
@@ -86,7 +103,7 @@ async function sessionHash(request, env) {
   const token = (request.headers.get('cookie') ?? '').split(';').map((part) => part.trim())
     .find((part) => part.startsWith(prefix))?.slice(prefix.length);
   return token && /^[0-9a-f]{64}$/.test(token) && env.SESSION_SECRET
-    ? digest(`${env.SESSION_SECRET}:${token}`)
+    ? sessionDigest(env, token)
     : null;
 }
 
@@ -99,7 +116,7 @@ export async function isOwner(request, env) {
 
 async function issueSession(request, env) {
   const token = randomHex(32);
-  const secretHash = await digest(`${env.SESSION_SECRET}:${token}`);
+  const secretHash = await sessionDigest(env, token);
   const now = Math.floor(Date.now() / 1000);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM sessions WHERE expires_at<=?').bind(now),
@@ -123,7 +140,7 @@ async function throttle(request, env, route) {
 
 export async function authRoute(route, request, env) {
   if (route === 'session' && request.method === 'GET') {
-    if (managedConfiguration(env)) return json({ authenticated: await isOwner(request, env), setup: false });
+    if (freeConfiguration(env) || managedConfiguration(env)) return json({ authenticated: await isOwner(request, env), setup: false });
     const owner = await env.DB.prepare('SELECT id FROM owner WHERE id=1').first();
     const authenticated = await isOwner(request, env);
     if (owner) return json({ authenticated, setup: false });
@@ -140,8 +157,9 @@ export async function authRoute(route, request, env) {
     return json({ authenticated: false }, 200, { 'set-cookie': cookie(request, '', 0) });
   }
   if (route !== 'login' && route !== 'setup') error(404, 'Page not found.');
-  const managed = managedConfiguration(env);
-  if (managed && route === 'setup') error(403, 'Owner setup is closed.');
+  const free = freeConfiguration(env);
+  const managed = free ? null : managedConfiguration(env);
+  if ((free || managed) && route === 'setup') error(403, 'Owner setup is closed.');
   const verifiedEmail = route === 'setup' && env.SITES_OWNER_EMAIL ? hostedOwner(request, env) : null;
   if (route === 'setup' && env.SITES_OWNER_EMAIL && !verifiedEmail) error(403, 'Verify the site owner first.');
   const attempt = await throttle(request, env, route);
@@ -151,8 +169,16 @@ export async function authRoute(route, request, env) {
   if (email.length > 254 || !emailPattern.test(email) || !password || password.length > 128) {
     error(400, 'Enter a valid email and password.');
   }
-  if (managed) {
-    await verifyManagedOwner(managed, email, password);
+  if (free || managed) {
+    if (free) {
+      // This mode verifies only a generated 48-byte random key. User-chosen
+      // passwords still use PBKDF2 locally or the configured auth provider.
+      if (!FREE_TOKEN.test(password) || !matches(await digest(password), free.verifier) || email !== free.email) {
+        error(401, 'Email or password is incorrect.');
+      }
+    } else {
+      await verifyManagedOwner(managed, email, password);
+    }
     await env.DB.prepare('DELETE FROM auth_attempts WHERE scope=?').bind(attempt).run();
     return issueSession(request, env);
   }

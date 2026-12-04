@@ -1,17 +1,18 @@
 import { DEFAULT_CATEGORIES, DEFAULT_LAYOUT, DEFAULT_SITE, DEFAULT_THEME, IMAGE_TYPES, MAX_IMAGE_BYTES, MEDIA_PATH } from '../shared/config.js';
 import { body, error, json, readBytes } from './http.js';
+import { deleteImage, imageTypeInStorage, loadImage, storeImage } from './media.js';
 import { confirmedPriceCheck, productLookup, refreshItemPrice } from './products.js';
 import * as validate from './validation.js';
 
 const ID = /^[a-f0-9-]{36}$/;
 
 export async function initialize(db) {
-  const current = await db.prepare('SELECT updated_at FROM public_revision WHERE id=1').first();
+  const current = await db.prepare('SELECT revision,updated_at FROM public_revision WHERE id=1').first();
   if (current) {
     if (!current.updated_at) {
       await db.prepare("UPDATE public_revision SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1 AND updated_at IS NULL").run();
     }
-    return;
+    return current.revision;
   }
   await db.batch([
     ...DEFAULT_CATEGORIES.map((name, index) => db.prepare(`INSERT OR IGNORE INTO categories(id,name,display_order)
@@ -20,6 +21,7 @@ export async function initialize(db) {
     db.prepare('INSERT OR IGNORE INTO layout_settings VALUES(1,?)').bind(JSON.stringify(DEFAULT_LAYOUT)),
     db.prepare("INSERT OR IGNORE INTO public_revision(id,updated_at) VALUES(1,strftime('%Y-%m-%dT%H:%M:%fZ','now'))"),
   ]);
+  return 0;
 }
 
 export async function snapshot(db, owner = false) {
@@ -46,51 +48,6 @@ export async function snapshot(db, owner = false) {
   };
 }
 
-export function events(db) {
-  const encoder = new TextEncoder();
-  let cancelled = false;
-  let timer;
-  let resume;
-  const stream = new ReadableStream({
-    async start(controller) {
-      let last;
-      let heartbeat = 0;
-      const deadline = Date.now() + 55_000;
-      try {
-        while (!cancelled && Date.now() < deadline) {
-          const { revision } = await db.prepare('SELECT revision FROM public_revision WHERE id=1').first();
-          if (cancelled) return;
-          if (revision !== last) {
-            controller.enqueue(encoder.encode(`retry: 1500\nevent: revision\ndata: ${revision}\n\n`));
-            last = revision;
-            heartbeat = Date.now();
-          } else if (Date.now() - heartbeat >= 10_000) {
-            controller.enqueue(encoder.encode('event: heartbeat\ndata: 1\n\n'));
-            heartbeat = Date.now();
-          }
-          await new Promise((resolve) => {
-            resume = resolve;
-            timer = setTimeout(resolve, 2_000);
-          });
-        }
-        if (!cancelled) controller.close();
-      } catch (failure) {
-        if (!cancelled) controller.error(failure);
-      }
-    },
-    cancel() {
-      cancelled = true;
-      clearTimeout(timer);
-      resume?.();
-    },
-  });
-  return new Response(stream, { headers: {
-    'content-type': 'text/event-stream; charset=utf-8',
-    'cache-control': 'no-cache, no-store, no-transform',
-    'x-accel-buffering': 'no',
-  } });
-}
-
 async function removeOrphan(env, url) {
   if (!MEDIA_PATH.test(url ?? '')) return;
   // Retire the URL in the same database statement that checks its references.
@@ -100,7 +57,7 @@ async function removeOrphan(env, url) {
     UNION ALL SELECT 1 FROM decorations WHERE asset_url=?
     UNION ALL SELECT 1 FROM appearance WHERE json_extract(theme_settings,'$.background_image')=?
   ) ON CONFLICT DO NOTHING RETURNING url`).bind(url, url, url, url).first();
-  if (retired) await env.BUCKET.delete(url.slice(7));
+  if (retired) await deleteImage(env, url.slice(7));
 }
 
 async function cleanup(env, url) {
@@ -113,8 +70,8 @@ async function cleanup(env, url) {
 
 async function requireStoredImage(env, url, expectedType) {
   if (!MEDIA_PATH.test(url ?? '')) return;
-  const object = await env.BUCKET.head(url.slice(7));
-  if (!object || (expectedType && object.httpMetadata?.contentType !== expectedType)) {
+  const contentType = await imageTypeInStorage(env, url.slice(7));
+  if (!contentType || (expectedType && contentType !== expectedType)) {
     error(400, 'This upload is unavailable. Choose the image again.');
   }
 }
@@ -235,7 +192,7 @@ async function upload(request, env) {
   if (imageType(bytes) !== type) error(415, 'The file does not match a supported image format.');
   const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' }[type];
   const key = `${crypto.randomUUID()}.${extension}`;
-  await env.BUCKET.put(key, bytes, { httpMetadata: { contentType: type } });
+  await storeImage(env, key, bytes, type);
   return json({ url: `/media/${key}`, type }, 201);
 }
 
@@ -246,10 +203,10 @@ export async function serveMedia(request, env, path, authorized) {
     UNION ALL SELECT 1 FROM appearance WHERE id='published' AND json_extract(theme_settings,'$.background_image')=?
     LIMIT 1`).bind(path, path, path).first();
   if (!published && !await authorized()) error(404, 'Image not found.');
-  const object = await env.BUCKET.get(path.slice(7));
+  const object = await loadImage(env, path.slice(7));
   if (!object) error(404, 'Image not found.');
   return new Response(request.method === 'HEAD' ? null : object.body, { headers: {
-    'content-type': object.httpMetadata.contentType,
+    'content-type': object.contentType,
     'cache-control': published ? 'public, max-age=60' : 'private, no-store',
     'x-content-type-options': 'nosniff',
     'cross-origin-resource-policy': 'same-origin',

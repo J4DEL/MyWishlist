@@ -21,11 +21,9 @@ function publicWishlist() {
   let data = empty;
   let loaded = false;
   let fetching = false;
-  let furtherRefresh = false;
   let connection = 'connecting';
-  let streamActive = false;
-  let streamRevision = Infinity;
-  let lastSse = 0;
+  let refreshTimer;
+  let failures = 0;
 
   root.innerHTML = `<div class="site-shell"><div class="site-background"></div><div id="decor-layer"></div>
     <div id="navigation"></div><main class="site-content" id="main"><div id="site-header"></div>
@@ -47,12 +45,7 @@ function publicWishlist() {
     const indicator = $('[data-connection]');
     if (!indicator) return;
     indicator.dataset.state = state;
-    indicator.lastElementChild.textContent = { live: 'Live', refreshing: 'Syncing', connecting: 'Connecting', offline: 'Offline' }[state];
-  }
-
-  function updateSyncStatus() {
-    const synchronized = loaded && streamActive && data.revision >= streamRevision;
-    updateConnection(!navigator.onLine ? 'offline' : synchronized ? 'live' : loaded ? 'refreshing' : 'connecting');
+    indicator.lastElementChild.textContent = { live: 'Live', connecting: 'Connecting', offline: 'Offline' }[state];
   }
 
   function renderCategories() {
@@ -105,21 +98,33 @@ function publicWishlist() {
   }
 
   async function refresh() {
-    if (fetching) { furtherRefresh = true; return; }
+    clearTimeout(refreshTimer);
+    if (fetching || document.hidden) return;
+    if (!navigator.onLine) {
+      updateConnection('offline');
+      if (!loaded) renderItems();
+      return;
+    }
     fetching = true;
     try {
-      const fresh = await api('/api/wishlist', { signal: AbortSignal.timeout(12_000) });
-      const change = !loaded || data.revision !== fresh.revision;
-      data = fresh;
-      loaded = true;
-      updateSyncStatus();
-      if (change) render();
+      const path = loaded ? `/api/wishlist?revision=${data.revision}` : '/api/wishlist';
+      const fresh = await api(path, { signal: AbortSignal.timeout(12_000) });
+      failures = 0;
+      updateConnection(navigator.onLine ? 'live' : 'offline');
+      if (fresh) {
+        data = fresh;
+        loaded = true;
+        render();
+      }
     } catch {
+      failures = Math.min(failures + 1, 2);
       updateConnection('offline');
       if (!loaded) renderItems();
     } finally {
       fetching = false;
-      if (furtherRefresh) { furtherRefresh = false; void refresh(); }
+      if (!document.hidden && navigator.onLine) {
+        refreshTimer = setTimeout(refresh, Math.min(60_000, 20_000 * 2 ** failures));
+      }
     }
   }
 
@@ -162,33 +167,13 @@ function publicWishlist() {
   });
   render();
   void refresh();
-  const live = new EventSource('/api/events');
-  function onSignal() {
-    lastSse = Date.now();
-    streamActive = true;
-    updateSyncStatus();
-    if (!loaded || data.revision < streamRevision) void refresh();
-  }
-  live.addEventListener('heartbeat', onSignal);
-  live.addEventListener('revision', (event) => {
-    streamRevision = Number(event.data);
-    onSignal();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(refreshTimer);
+    else void refresh();
   });
-  live.onerror = () => {
-    streamActive = false;
-    if (navigator.onLine) { updateConnection('refreshing'); void refresh(); }
-    else updateConnection('offline');
-  };
-  setInterval(() => {
-    if (Date.now() - lastSse > 15_000) {
-      streamActive = false;
-      if (document.visibilityState === 'visible') void refresh();
-    }
-  }, 7_000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
   window.addEventListener('online', () => void refresh());
   window.addEventListener('offline', () => {
-    streamActive = false;
+    clearTimeout(refreshTimer);
     updateConnection('offline');
   });
 }

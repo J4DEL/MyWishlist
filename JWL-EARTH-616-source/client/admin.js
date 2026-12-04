@@ -1,6 +1,7 @@
 import { ANCHORS, DEFAULT_SITE, DEFAULT_THEME, FONT_OPTIONS, IMAGE_TYPES, MAX_IMAGE_BYTES, PRIORITIES } from '../shared/config.js';
 import { bindDrag, DragPreview, setDragImage } from './decorations.js';
 import { Footer, Header, PersonalMessage } from './layout.js';
+import { refreshPrices } from './price-refresh.js';
 import { ThemeProvider } from './theme.js';
 import { announce, api, bindImageFallback, html, icon, options, status, thumbnail, withForm } from './ui.js';
 import { priceLabel, Rank } from './wishlist.js';
@@ -162,25 +163,13 @@ export async function AdminDashboard(root) {
     if (refreshingAll) return;
     refreshingAll = true;
     button.disabled = true;
-    const eligible = data.items.filter((item) => item.price_refresh_enabled);
-    let refreshed = 0;
-    let unavailable = 0;
-    let stop = '';
     try {
-      for (const item of eligible) {
-        status(root, `Checking ${refreshed + unavailable + 1} of ${eligible.length} prices…`);
-        try {
-          await api('/api/admin/price-refresh/' + item.id, { method: 'POST' });
-          refreshed++;
-        } catch (failure) {
-          if (failure.status === 429 || failure.status === 401 || !failure.status) {
-            stop = failure.message;
-            break;
-          }
-          unavailable++;
-        }
-      }
-      await reload([`Prices refreshed ${refreshed} of ${eligible.length}.`,
+      const { total, refreshed, unavailable, stop } = await refreshPrices(
+        data.items,
+        (id) => api('/api/admin/price-refresh/' + id, { method: 'POST' }),
+        (current, count) => status(root, `Checking ${current} of ${count} prices…`),
+      );
+      await reload([`Prices refreshed ${refreshed} of ${total}.`,
         unavailable ? `${unavailable} unavailable.` : '', stop].filter(Boolean).join(' '));
     } finally {
       refreshingAll = false;

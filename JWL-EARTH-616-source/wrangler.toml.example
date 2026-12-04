@@ -1,0 +1,19 @@
+name = "jwl-earth-616"
+main = "dist/server/index.js"
+compatibility_date = "2026-12-03"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[vars]
+JWL_AUTH_MODE = "free-token"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "jwl-wishlist"
+database_id = "YOUR_D1_DATABASE_ID"
+migrations_dir = "drizzle"
+
+[[kv_namespaces]]
+binding = "MEDIA"
+id = "YOUR_KV_NAMESPACE_ID"

@@ -7,6 +7,7 @@ const retailers = new Set([
   'www.indigo.ca', 'www.simons.ca', 'www.uniqlo.com',
 ]);
 const HTML_LIMIT = 256 * 1024;
+const RECORD_LIMIT = 96;
 const CACHE_SECONDS = 300;
 const UNAVAILABLE = 'This retailer did not provide product details. You can enter them manually.';
 const stockLabels = {
@@ -66,17 +67,18 @@ export function extractProduct(markup, source) {
   for (const [, attributes, content] of markup.matchAll(scriptPattern)) {
     if (!/(?:^|\s)type\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json'|application\/ld\+json(?=\s|$))/i.test(attributes)) continue;
     if (++scripts > 12) break;
-    try { records.push(...nodes(JSON.parse(content)).slice(0, 64)); }
+    try { records.push(...nodes(JSON.parse(content)).slice(0, RECORD_LIMIT - records.length)); }
     catch { /* An invalid block does not invalidate the other structured data. */ }
+    if (records.length >= RECORD_LIMIT) break;
   }
-  for (let index = 0; index < Math.min(records.length, 96); index++) {
-    records.push(...nodes(records[index]?.['@graph']).slice(0, 64));
+  for (let index = 0; index < records.length && records.length < RECORD_LIMIT; index++) {
+    records.push(...nodes(records[index]?.['@graph']).slice(0, RECORD_LIMIT - records.length));
   }
   const products = records.filter((record) => hasType(record, 'Product'));
   const product = products.find((record) => record.url === source || record.mainEntityOfPage === source) ?? products[0];
   if (!product) return null;
   const offers = nodes(product.offers).slice(0, 16).map((offer) => {
-    if (offer?.['@id'] && !offer.price && !offer.priceSpecification) {
+    if (offer?.['@id'] && offer.price == null && !offer.priceSpecification) {
       offer = records.find((record) => record?.['@id'] === offer['@id'] && record !== offer) ?? offer;
     }
     return offer && !hasType(offer, 'AggregateOffer') ? offerDetails(offer) : null;

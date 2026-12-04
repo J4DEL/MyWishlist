@@ -11,6 +11,9 @@ const setup = process.env.OWNER_SETUP_CODE || randomBytes(24).toString('base64ur
 const env = await localRuntime('outputs/local-data', {
   SESSION_SECRET: process.env.SESSION_SECRET || randomBytes(48).toString('base64url'),
   OWNER_SETUP_CODE: setup,
+  JWL_AUTH_MODE: process.env.JWL_AUTH_MODE,
+  FREE_OWNER_EMAIL: process.env.FREE_OWNER_EMAIL,
+  FREE_OWNER_TOKEN_SHA256: process.env.FREE_OWNER_TOKEN_SHA256,
   SUPABASE_URL: process.env.SUPABASE_URL,
   SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY,
   SUPABASE_OWNER_ID: process.env.SUPABASE_OWNER_ID,
@@ -36,5 +39,7 @@ const server = createServer(async (incoming, outgoing) => {
 const port = Number(process.env.JWL_DEV_PORT || 4173);
 server.listen(port, '127.0.0.1', async () => {
   console.log(`Wishlist preview: http://127.0.0.1:${port}`);
-  if (!env.SUPABASE_URL && !await env.DB.prepare('SELECT id FROM owner WHERE id=1').first()) console.log(`Local owner setup code: ${setup}`);
+  if (env.JWL_AUTH_MODE !== 'free-token' && !env.SUPABASE_URL && !await env.DB.prepare('SELECT id FROM owner WHERE id=1').first()) {
+    console.log(`Local owner setup code: ${setup}`);
+  }
 });

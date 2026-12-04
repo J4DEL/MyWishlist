@@ -18,6 +18,7 @@ const modules = [
   ['validation', 'server/validation.js'],
   ['auth', 'server/auth.js'],
   ['products', 'server/products.js'],
+  ['media', 'server/media.js'],
   ['data', 'server/data.js'],
   ['entrypoint', 'server/index.js'],
 ];

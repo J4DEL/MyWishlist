@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { DEFAULT_SITE, DEFAULT_THEME } from '../shared/config.js';
 import { matchingItems } from '../client/wishlist.js';
+import { refreshPrices } from '../client/price-refresh.js';
 import { extractProduct, lookupUrl } from '../server/products.js';
 import { localRuntime } from './local-runtime.mjs';
 
@@ -18,7 +19,6 @@ const config = {
 const origin = 'https://wishlist.test';
 let environment = await localRuntime(directory, config);
 let cookie;
-let stream;
 
 async function send(path, settings = {}) {
   const { method = 'GET', body, owner = false, from = origin, expected = 200, identity = {} } = settings;
@@ -53,9 +53,7 @@ try {
   await send('/api/auth/setup', { method: 'POST', body: { ...credentials, code: config.OWNER_SETUP_CODE }, expected: 403 });
   await send('/api/auth/login', { method: 'POST', body: { ...credentials, password: 'wrong password' }, expected: 401 });
 
-  const decoder = new TextDecoder();
-  stream = (await send('/api/events')).body.getReader();
-  assert.match(decoder.decode((await stream.read()).value), /data: 0/);
+  await send('/api/wishlist?revision=0', { expected: 204 });
 
   const { id: category } = await (await send('/api/admin/categories', {
     method: 'POST', owner: true, body: { name: 'Custom', display_order: 5 },
@@ -71,10 +69,8 @@ try {
   await send('/api/admin/items', { method: 'POST', owner: true, body: { ...item, notes: 'a'.repeat(25_000) }, expected: 413 });
   await send('/api/admin/items', { method: 'POST', owner: true, body: item, from: 'https://foreign.test', expected: 403 });
   const { id: itemId } = await (await send('/api/admin/items', { method: 'POST', owner: true, body: item })).json();
-  assert.match(decoder.decode((await stream.read()).value), /data: [1-9]/);
-  await stream.cancel();
-  stream = undefined;
-  const visible = await read();
+  const visible = await (await send('/api/wishlist?revision=0')).json();
+  await send('/api/wishlist?revision=' + visible.revision, { expected: 204 });
   assert.equal(visible.items[0].price, 8005);
   assert.equal(visible.items[0].product_url, item.product_url);
   assert.equal(matchingItems(visible.items, { category, sort: 'most', price: '50to100', min: '', max: '' })[0].id, itemId);
@@ -145,6 +141,18 @@ try {
   assert.equal(lookupUrl('http://www.bestbuy.ca/path'), null);
   assert.equal(lookupUrl('https://www.bestbuy.ca@other.test/path'), null);
   assert.equal(lookupUrl('https://127.0.0.1/'), null);
+  const bulkCalls = [];
+  const bulk = await refreshPrices([
+    { id: 'saved', price_refresh_enabled: 1 }, { id: 'locked', price_refresh_enabled: 0 },
+    { id: 'unsupported', price_refresh_enabled: 1 }, { id: 'limited', price_refresh_enabled: 1 },
+    { id: 'unreached', price_refresh_enabled: 1 },
+  ], async (id) => {
+    bulkCalls.push(id);
+    if (id === 'unsupported') throw Object.assign(new Error('Unavailable'), { status: 422 });
+    if (id === 'limited') throw Object.assign(new Error('Try again later'), { status: 429 });
+  }, () => {});
+  assert.deepEqual(bulkCalls, ['saved', 'unsupported', 'limited']);
+  assert.deepEqual(bulk, { total: 4, refreshed: 1, unavailable: 1, stop: 'Try again later' });
 
   const originalFetch = globalThis.fetch;
   let fetched = 0;
@@ -208,9 +216,61 @@ try {
   await send('/api/auth/setup', { method: 'POST', identity, body: { password: credentials.password } });
   await send('/api/auth/setup', { method: 'POST', identity, body: { password: credentials.password }, expected: 403 });
   await send('/api/auth/login', { method: 'POST', body: credentials });
-  console.log('Passed: existing wishlist features, product metadata parsing, price refresh and overrides, cache, request bounds, and authorization.');
+
+  environment.close();
+  const ownerToken = randomBytes(48).toString('base64url');
+  const freeConfig = {
+    ...config,
+    JWL_AUTH_MODE: 'free-token',
+    FREE_OWNER_EMAIL: credentials.email,
+    FREE_OWNER_TOKEN_SHA256: createHash('sha256').update(ownerToken).digest('hex'),
+  };
+  environment = await localRuntime(join(directory, 'free-worker'), freeConfig);
+  delete environment.BUCKET;
+  const uploads = new Map();
+  let readsAvailable = false;
+  environment.MEDIA = {
+    async put(key, value, { metadata }) {
+      assert.ok(value instanceof ArrayBuffer);
+      uploads.set(key, { value: Buffer.from(value), metadata });
+    },
+    async getWithMetadata(key, { type }) {
+      assert.equal(type, 'stream');
+      const entry = readsAvailable ? uploads.get(key) : null;
+      return { value: entry ? new Blob([entry.value]).stream() : null, metadata: entry?.metadata };
+    },
+    async delete(key) { uploads.delete(key); },
+  };
+  await send('/api/auth/setup', { method: 'POST', body: { ...credentials, code: config.OWNER_SETUP_CODE }, expected: 403 });
+  await send('/api/auth/login', { method: 'POST', body: credentials, expected: 401 });
+  const freeLogin = await send('/api/auth/login', { method: 'POST', body: { email: credentials.email, password: ownerToken } });
+  cookie = freeLogin.headers.get('set-cookie').split(';')[0];
+  assert.equal((await (await send('/api/auth/session', { owner: true })).json()).authenticated, true);
+
+  // GIF89a with two different 1x1 frames, a delay, and a looping extension.
+  const animatedGif = Buffer.from(
+    '47494638396101000100800000000000ffffff21ff0b4e45545343415045322e300301000000' +
+    '21f90400050000002c000000000100010000020244010021f90400050000002c00000000010001000002024c01003b', 'hex',
+  );
+  const freeUpload = await (await send('/api/admin/upload', {
+    method: 'POST', owner: true, body: animatedGif, expected: 201,
+  })).json();
+  const { id: gifId } = await (await send('/api/admin/decorations', {
+    method: 'POST', owner: true, body: { ...settings, asset_url: freeUpload.url, visible: true },
+  })).json();
+  assert.equal((await read()).decorations[0].id, gifId);
+  await send(freeUpload.url, { expected: 404 });
+  readsAvailable = true;
+  const visitorGif = await send(freeUpload.url);
+  assert.equal(visitorGif.headers.get('content-type'), 'image/gif');
+  assert.deepEqual(Buffer.from(await visitorGif.arrayBuffer()), animatedGif);
+  await send('/api/admin/decorations/' + gifId, { method: 'DELETE', owner: true });
+  assert.equal(uploads.size, 0);
+  assert.equal(await environment.DB.prepare('SELECT 1 FROM kv_media').first(), null);
+  environment.FREE_OWNER_TOKEN_SHA256 = 'f'.repeat(64);
+  await send('/api/admin/data', { owner: true, expected: 401 });
+  console.log('Passed: wishlist, product autofill, price overrides, cache, request bounds, conditional sync, Free owner credentials, KV GIFs, and persistence.');
 } finally {
-  await stream?.cancel();
   environment.close();
   await rm(directory, { recursive: true, force: true });
 }
